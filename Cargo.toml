@@ -1,0 +1,3 @@
+[workspace]
+resolver = "2"
+members = ["crates/mydns-core", "crates/mydns-windows", "crates/mydns-android"]

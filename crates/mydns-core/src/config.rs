@@ -1,0 +1,248 @@
+//! Config file loader (§6 spec): TOML kecil buatan sendiri, cukup untuk
+//! bentuk persis §6 — `[[upstreams]]` berulang + `[keepalive]`.
+//!
+//! ponytail: tanpa `serde`/`toml`. File ini hanya membaca 6 key string/int
+//! yang dikenal; key tak dikenal diabaikan, baris tak dikenal = error.
+//! Upgrade path: crate `toml` bila config pengguna nyata butuh fitur penuh.
+
+use std::net::IpAddr;
+use std::path::Path;
+use std::time::Duration;
+
+// Proto tinggal di upstream.rs (Task 3); re-export agar pemanggil config
+// tidak perlu dua path import.
+pub use crate::upstream::Proto;
+
+#[derive(Debug)]
+pub enum CfgError {
+    Io(String),
+    /// Line number (1-indexed) + human-readable reason.
+    Parse(usize, String),
+}
+
+impl std::fmt::Display for CfgError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CfgError::Io(m) => write!(f, "config io: {m}"),
+            CfgError::Parse(line, m) => write!(f, "config line {line}: {m}"),
+        }
+    }
+}
+impl std::error::Error for CfgError {}
+
+/// ponytail: UpstreamCfg dibangun di sini (Task 4); root_store diisi pemanggil
+/// (Task 6 pool) dengan webpki-roots — config adalah data murni.
+pub struct Config {
+    pub upstreams: Vec<crate::upstream::UpstreamCfg>,
+    pub keepalive_interval: Duration,
+    /// Local listen address for UDP+TCP (`[server] bind`, §6). Default
+    /// `127.0.0.1:53`; tests use `127.0.0.1:0` for an ephemeral port.
+    pub bind_addr: String,
+}
+
+pub fn load(path: &Path) -> Result<Config, CfgError> {
+    let text = std::fs::read_to_string(path).map_err(|e| CfgError::Io(e.to_string()))?;
+    load_str(&text)
+}
+
+pub fn load_str(text: &str) -> Result<Config, CfgError> {
+    let mut upstreams: Vec<PendingUpstream> = Vec::new();
+    let mut keepalive_secs: u64 = 30; // §7 spec default
+    let mut bind_addr: String = "127.0.0.1:53".into();
+    enum Section {
+        Upstream(PendingUpstream),
+        Keepalive,
+        Server,
+    }
+    let mut section: Option<Section> = None;
+
+    for (i, raw) in text.lines().enumerate() {
+        let line_no = i + 1;
+        let line = strip_comment(raw).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line == "[[upstreams]]" {
+            if let Some(Section::Upstream(p)) = section.take() {
+                upstreams.push(p);
+            }
+            section = Some(Section::Upstream(PendingUpstream::default()));
+            continue;
+        }
+        if line == "[keepalive]" {
+            if let Some(Section::Upstream(p)) = section.take() {
+                upstreams.push(p);
+            }
+            section = Some(Section::Keepalive);
+            continue;
+        }
+        if line == "[server]" {
+            if let Some(Section::Upstream(p)) = section.take() {
+                upstreams.push(p);
+            }
+            section = Some(Section::Server);
+            continue;
+        }
+        let (key, value) = parse_kv(line).ok_or_else(|| {
+            CfgError::Parse(line_no, format!("expected key = value, got: {line:?}"))
+        })?;
+        match &mut section {
+            Some(Section::Upstream(p)) => {
+                set_upstream_field(p, key, &value)
+                    .map_err(|m| CfgError::Parse(line_no, m))?;
+            }
+            Some(Section::Keepalive) => {
+                if key == "interval_secs" {
+                    keepalive_secs = parse_u64(&value)
+                        .ok_or_else(|| CfgError::Parse(line_no, "interval_secs must be an integer".into()))?;
+                } else {
+                    return Err(CfgError::Parse(
+                        line_no,
+                        format!("unknown keepalive key: {key:?}"),
+                    ));
+                }
+            }
+            Some(Section::Server) => {
+                if key == "bind" {
+                    bind_addr = unquote(value)
+                        .ok_or_else(|| CfgError::Parse(line_no, "bind must be a quoted string".into()))?;
+                } else {
+                    return Err(CfgError::Parse(
+                        line_no,
+                        format!("unknown server key: {key:?}"),
+                    ));
+                }
+            }
+            None => {
+                return Err(CfgError::Parse(
+                    line_no,
+                    format!("key outside any section: {key:?}"),
+                ))
+            }
+        }
+    }
+    if let Some(Section::Upstream(p)) = section.take() {
+        upstreams.push(p);
+    }
+
+    let built = upstreams
+        .into_iter()
+        .map(|p| p.build())
+        .collect::<Result<Vec<_>, CfgError>>()?;
+
+    Ok(Config {
+        upstreams: built,
+        keepalive_interval: Duration::from_secs(keepalive_secs),
+        bind_addr,
+    })
+}
+
+#[derive(Default)]
+struct PendingUpstream {
+    protocol: Option<Proto>,
+    host: Option<String>,
+    port: Option<u16>,
+    path: Option<String>,
+    sni: Option<String>,
+}
+
+impl PendingUpstream {
+    fn build(self) -> Result<crate::upstream::UpstreamCfg, CfgError> {
+        let protocol = self
+            .protocol
+            .ok_or_else(|| CfgError::Parse(0, "[[upstreams]] missing protocol".into()))?;
+        let host = self
+            .host
+            .ok_or_else(|| CfgError::Parse(0, "[[upstreams]] missing host".into()))?;
+        let host_is_ip = host.parse::<IpAddr>().is_ok();
+        let sni = match self.sni {
+            Some(s) => s,
+            None if host_is_ip => {
+                return Err(CfgError::Parse(
+                    0,
+                    "sni is required when host is an IP literal".into(),
+                ))
+            }
+            None => host.clone(),
+        };
+        Ok(crate::upstream::UpstreamCfg {
+            protocol,
+            host,
+            port: self.port.unwrap_or(443),
+            path: self.path.unwrap_or_else(|| "/dns-query".into()),
+            sni,
+            addr: None,
+            // Filled by the pool (Task 6) with webpki-roots. Empty store =
+            // "not yet configured"; DoT/DoH dial will fail loudly until then.
+            root_store: std::sync::Arc::new(rustls::RootCertStore::empty()),
+        })
+    }
+}
+
+fn set_upstream_field(p: &mut PendingUpstream, key: &str, value: &str) -> Result<(), String> {
+    match key {
+        "protocol" => {
+            let value = unquote(value).unwrap_or_else(|| value.to_string());
+            p.protocol = Some(match value.as_str() {
+                "doh" => Proto::Doh,
+                "doh3" => Proto::Doh3,
+                "dot" => Proto::Dot,
+                "doq" => Proto::Doq,
+                other => return Err(format!("unknown protocol: {other:?}")),
+            });
+            Ok(())
+        }
+        "host" => {
+            p.host = Some(unquote(value).ok_or("host must be a quoted string")?);
+            Ok(())
+        }
+        "port" => {
+            p.port = Some(
+                value
+                    .parse::<u16>()
+                    .map_err(|_| "port must be an integer 0-65535".to_string())?,
+            );
+            Ok(())
+        }
+        "path" => {
+            p.path = Some(unquote(value).ok_or("path must be a quoted string")?);
+            Ok(())
+        }
+        "sni" => {
+            p.sni = Some(unquote(value).ok_or("sni must be a quoted string")?);
+            Ok(())
+        }
+        _other => Ok(()), // ponytail: unknown upstream keys ignored (forward-compat)
+    }
+}
+
+/// `#` starts a comment only outside quotes (§6 examples use trailing comments).
+fn strip_comment(line: &str) -> &str {
+    let mut in_q = false;
+    for (i, c) in line.char_indices() {
+        match c {
+            '"' => in_q = !in_q,
+            '#' if !in_q => return &line[..i],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn parse_kv(line: &str) -> Option<(&str, &str)> {
+    let (k, v) = line.split_once('=')?;
+    Some((k.trim(), v.trim()))
+}
+
+fn unquote(v: &str) -> Option<String> {
+    let v = v.trim();
+    if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
+        Some(v[1..v.len() - 1].to_string())
+    } else {
+        None
+    }
+}
+
+fn parse_u64(v: &str) -> Option<u64> {
+    v.trim().parse().ok()
+}

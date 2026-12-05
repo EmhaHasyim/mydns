@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- MyDns v1: DNS-only VpnService. Consent dialog = VpnService.prepare()
+     standard flow (the Activity/UI that calls prepare() is out of v1 scope;
+     this manifest only declares the service + permissions it needs). -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.mydns">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+
+    <application
+        android:label="MyDns"
+        android:theme="@android:style/Theme.Material">
+
+        <service
+            android:name=".MyDnsService"
+            android:permission="android.permission.BIND_VPN_SERVICE"
+            android:foregroundServiceType=""
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.net.VpnService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.net.VpnService.SUPPORTS_ALWAYS_ON_VPN"
+                android:value="true" />
+        </service>
+    </application>
+</manifest>

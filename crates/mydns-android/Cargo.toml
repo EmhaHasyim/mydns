@@ -1,0 +1,13 @@
+[package]
+name = "mydns-android"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+mydns-core = { path = "../mydns-core" }
+tokio = { version = "1", default-features = false, features = ["rt", "time"] }
+# ponytail: jni HANYA di shell Android (plan Task 8 Step 2) — tidak masuk core.
+jni = "0.21"

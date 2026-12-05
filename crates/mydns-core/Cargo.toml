@@ -1,0 +1,24 @@
+[package]
+name = "mydns-core"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "sync", "io-util"] }
+quinn = { version = "0.11", default-features = false, features = ["rustls-aws-lc-rs", "runtime-tokio", "futures-io"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
+tokio-rustls = "0.26"
+h2 = "0.4"
+h3 = { version = "0.0.8", default-features = false }
+h3-quinn = "0.0.10"
+webpki-roots = "1"
+async-trait = "0.1"
+bytes = "1"
+http = "1"
+rustls-pemfile = "2"
+
+[dev-dependencies]
+tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "sync", "io-util", "macros"] }
+futures-util = "0.3"
+h2 = { version = "0.4", features = ["stream"] }
+# ponytail: hanya untuk StreamExt::next di test server h2; sudah transitif via h3.
