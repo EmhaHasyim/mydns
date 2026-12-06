@@ -21,17 +21,44 @@ a small pool (4). Spec: `docs/superpowers/specs/`.
 | Crate | What |
 |---|---|
 | `crates/mydns-core` | Shared engine: config parser, pool, transports, local server |
-| `crates/mydns-windows` | Windows shell: records DNS, points the interface at 127.0.0.1, restores on Ctrl-C |
+| `crates/mydns-windows` | Windows shell: ratatui TUI (start/stop, upstream stats, log) over the DNS swap |
 | `crates/mydns-android` | Android shell: JNI shim + `VpnService` (Kotlin) |
+
+## Install (Windows)
+
+One-liner (per-user, no administrator needed to install):
+
+```powershell
+powershell -c "irm https://raw.githubusercontent.com/EmhaHasyim/mydns/main/install.ps1 | iex"
+```
+
+This downloads the latest GitHub Release, puts `mydns.exe` in
+`%LOCALAPPDATA%\Programs\MyDns`, and adds that folder to your user PATH.
+Open a **new** PowerShell/cmd window afterwards so the PATH change is seen.
 
 ## Quick start (Windows)
 
 1. Copy `config.example.toml` to `config.toml` and adjust upstreams.
-2. Build: `cargo build --release -p mydns-windows`
-3. Run **as Administrator**: `mydns-windows.exe config.toml`
-4. Ctrl-C stops the core and restores the interface DNS. If you kill the
-   process any other way, reset manually:
-   `Set-DnsClientServerAddress -InterfaceIndex <idx> -ResetServerAddresses`
+2. Run **as Administrator** (required to swap DNS settings):
+
+   ```powershell
+   mydns config.toml
+   ```
+
+   Or from source: `cargo build --release -p mydns-windows`, then
+   `.\target\release\mydns.exe config.toml`.
+
+3. The TUI opens stopped. Press `S` to start (it reloads the config,
+   records the current DNS, points the interface at 127.0.0.1, and starts
+   the core) and `S` again to stop (core shutdown, then DNS restored).
+   Press `Q` to quit. Upstream counters and the log tail update live.
+
+   Healing note: restore failure is a hard error (exit != 0), never a
+   silent success. If you kill the process without `Q`, reset manually:
+
+   ```powershell
+   Set-DnsClientServerAddress -InterfaceIndex <idx> -ResetServerAddresses
+   ```
 
 ## Config
 
@@ -47,9 +74,17 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
+Cut a release by tagging `v*` — `.github/workflows/release.yml` builds
+`mydns.exe` and attaches the zip:
+
+```powershell
+git tag v0.3.0; git push origin v0.3.0
+```
+
 ## Platform notes
 
-- **Windows**: needs Administrator (PowerShell `Set-DnsClientServerAddress`).
+- **Windows**: needs Administrator at run time (PowerShell
+  `Set-DnsClientServerAddress`); installing does not.
 - **Android**: `VpnService` is declared but the TUN descriptor is never
   read traffic-wise in v1 — core sockets go out the physical route. The
   Android target is not compiled on host builds.
