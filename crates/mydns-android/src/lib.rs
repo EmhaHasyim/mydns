@@ -13,7 +13,49 @@
 //! - `#[cfg(target_os = "android")]` gates the JNI exports; host builds
 //!   still compile the shim functions so the host test can drive them.
 
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex as StdMutex;
+
+/// Android app processes cannot bind TCP/UDP ports below 1024
+/// (CAP_NET_BIND_SERVICE is held by system services such as netd).
+/// The VPN advertises ::1 to Android's resolver, which always uses
+/// destination port 53, so Android's local address is mapped to this
+/// unprivileged listener by the service. IPv6 loopback is also the
+/// only tunnel address Android accepts for the VPN interface.
+/// Keeping the mapping in the JNI shell leaves shared Windows config
+/// semantics intact.
+pub const ANDROID_BIND: &str = "[::1]:15353";
+
+/// Load the Android-effective configuration. A non-empty
+/// `mydns-dns.txt` next to `config.toml` replaces the TOML upstream
+/// list exactly as on Windows; a malformed list is an error, never a
+/// silent fallback. The configured loopback bind is then mapped to
+/// [ANDROID_BIND] on Android because port 53 is privileged.
+pub fn effective_config(config_path: &Path) -> Result<mydns_core::config::Config, String> {
+    let mut cfg = mydns_core::config::load(config_path)
+        .map_err(|e| format!("config: {e}"))?;
+    let list_path: PathBuf = mydns_core::config::dns_list_path(config_path);
+    let file_rows = mydns_core::config::load_dns_list(&list_path)
+        .map_err(|e| format!("dns list: {e}"))?;
+    if !file_rows.is_empty() {
+        cfg.upstreams = file_rows;
+    }
+    // Intentionally unconditional: this function is the Android shell's
+    // effective-config constructor, and the host test exercises the same
+    // privileged-port mapping that Android will use.
+    if cfg.bind_addr.ip().is_loopback() && cfg.bind_addr.port() < 1024 {
+        let requested = cfg.bind_addr;
+        cfg.bind_addr = ANDROID_BIND
+            .parse::<SocketAddr>()
+            .expect("static Android bind address");
+        eprintln!(
+            "mydns-android: privileged loopback bind {requested} unavailable to app; using {}",
+            cfg.bind_addr
+        );
+    }
+    Ok(cfg)
+}
 
 static STATE: StdMutex<Option<std::thread::JoinHandle<()>>> = StdMutex::new(None);
 static STOP_TX: StdMutex<Option<tokio::sync::oneshot::Sender<()>>> = StdMutex::new(None);
@@ -21,10 +63,10 @@ static STOP_TX: StdMutex<Option<tokio::sync::oneshot::Sender<()>>> = StdMutex::n
 /// Start the core from a config file path. Returns false on any error
 /// (bad config, already running, bind failure) — never panics.
 pub fn jni_start(config_path: &str) -> bool {
-    let cfg = match mydns_core::config::load(std::path::Path::new(config_path)) {
+    let cfg = match effective_config(Path::new(config_path)) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("mydns-android: config load failed: {e}");
+            eprintln!("mydns-android: {e}");
             return false;
         }
     };
