@@ -7,6 +7,7 @@ JDK 17+, Android SDK (platform-tools + emulator + satu system-image).
 
 ```powershell
 $env:Path = "$env:LOCALAPPDATA\Android\Sdk\ndk\android-ndk-r28\toolchains\llvm\prebuilt\windows-x86_64\bin;$env:Path"
+$env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = "aarch64-linux-android21-clang.cmd"  # .cmd wajib di Windows
 cargo build -p mydns-android --target aarch64-linux-android --release
 New-Item -ItemType Directory -Force android/app/src/main/jniLibs/arm64-v8a | Out-Null
 Copy-Item target/aarch64-linux-android/release/libmydns_android.so android/app/src/main/jniLibs/arm64-v8a/
