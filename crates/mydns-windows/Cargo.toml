@@ -8,3 +8,7 @@ mydns-core = { path = "../mydns-core" }
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "time", "macros"] }
 ratatui = "0.29"
 crossterm = "0.28"
+
+[[bin]]
+name = "mydns"
+path = "src/main.rs"

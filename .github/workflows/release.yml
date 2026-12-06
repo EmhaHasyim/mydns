@@ -1,0 +1,31 @@
+name: Release
+
+# Tag a release and this builds the Windows binary and attaches it.
+#   git tag v0.2.0 && git push origin v0.2.0
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build mydns (Windows)
+        run: cargo build --release -p mydns-windows
+      - name: Package zip
+        shell: pwsh
+        run: |
+          $dir = "mydns-windows-x86_64-pc-windows-msvc"
+          New-Item -ItemType Directory -Path $dir -Force | Out-Null
+          Copy-Item target/release/mydns.exe $dir/mydns.exe
+          Copy-Item config.example.toml $dir/config.example.toml
+          Compress-Archive -Path $dir -DestinationPath "$dir.zip" -Force
+      - name: Upload to release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: mydns-windows-x86_64-pc-windows-msvc.zip

@@ -4,7 +4,7 @@
 //! core, rollback on failure; stop restores DNS unconditionally).
 //!
 //! ```text
-//! mydns-windows <config.toml>
+//! mydns <config.toml>
 //! ```
 //!
 //! Honest notes:
@@ -28,7 +28,7 @@ fn main() -> ExitCode {
     let config_path = match std::env::args().nth(1) {
         Some(p) => p,
         None => {
-            eprintln!("usage: mydns-windows <config.toml>");
+            eprintln!("usage: mydns <config.toml>");
             return ExitCode::FAILURE;
         }
     };
