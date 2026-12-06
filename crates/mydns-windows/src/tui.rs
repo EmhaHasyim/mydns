@@ -17,7 +17,9 @@ use mydns_core::pool::EntryStats;
 use mydns_core::upstream::{Proto, UpstreamCfg};
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use ratatui::Terminal;
 
 /// Commands from the UI event loop to the core thread.
@@ -25,20 +27,107 @@ pub enum Cmd {
     Start,
     Stop,
     Quit,
+    Add(UpstreamCfg),
+    Remove(usize),
 }
 
 /// Shared UI snapshot, written by the core thread.
 #[derive(Default)]
 pub struct UiState {
     pub running: bool,
+    /// Ordered start sequence is in flight (load config -> set DNS
+    /// -> start core). Rendered ◐ STARTING; S is ignored until it
+    /// settles (running flips true, or start fails back to STOPPED).
+    pub starting: bool,
     pub iface: Option<u32>,
     pub stats: Vec<EntryStats>,
+    /// Effective DNS list (file `mydns-dns.txt` if it exists, else
+    /// TOML `[[upstreams]]` serialized). Always rendered, running
+    /// or not; stats join onto it by index while running.
+    pub rows: Vec<UpstreamCfg>,
+    /// Effective list changed since the running pool started →
+    /// panel/footer say it applies at the next Start, and stats
+    /// are NOT joined onto changed rows.
+    pub pending_restart: bool,
     /// Set when a Stop/Quit restore failed; main reports it after the
     /// terminal is restored and exits nonzero (never silent).
     pub final_restore_error: Option<String>,
 }
 
 pub type SharedUi = Arc<Mutex<UiState>>;
+
+/// Local event-loop mode (not shared): text input for Add DNS.
+struct InputMode {
+    text: String,
+    error: Option<String>,
+}
+
+fn header_line(bind: &str, st: &UiState) -> Line<'static> {
+    let iface = st.iface.map(|i| i.to_string()).unwrap_or_else(|| "?".into());
+    let meta = Style::default().fg(Color::DarkGray);
+    let bold = Style::default().add_modifier(Modifier::BOLD);
+    let (word, style) = if st.starting {
+        ("◐ STARTING", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))
+    } else if st.running {
+        ("● RUNNING", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD))
+    } else {
+        ("■ STOPPED", Style::default().fg(Color::Red).add_modifier(Modifier::BOLD))
+    };
+    let mut spans = vec![
+        Span::styled(" MyDns ", bold),
+        Span::styled(word, style),
+        Span::styled(format!("  {bind}  iface {iface}   "), meta),
+    ];
+    if st.running {
+        let ok: u64 = st.stats.iter().map(|s| s.successes).sum();
+        let fail: u64 = st.stats.iter().map(|s| s.failures).sum();
+        spans.push(Span::styled(format!("↑ {ok}  ↓ {fail}"), Style::default().fg(Color::Cyan)));
+    }
+    Line::from(spans)
+}
+
+fn preview_line(input: &str, rows: &[UpstreamCfg], running: bool) -> Line<'static> {
+    if input.trim().is_empty() {
+        return Line::from(Span::styled(
+            "ketik alamat DNS — contoh: quic://doh.tiar.app · doh.tiar.app · tls://8.8.8.8?sni=dns.google",
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
+    match mydns_core::upstream::parse_dns_url(input) {
+        Ok(out) => {
+            if rows.iter().any(|r| mydns_core::upstream::same_upstream(r, &out.cfg)) {
+                return Line::from(Span::styled(
+                    "✗ sudah ada (duplicate)",
+                    Style::default().fg(Color::Red),
+                ));
+            }
+            let mut text = format!(
+                "✓ {} · {} · {} · SNI {}",
+                proto_label(out.cfg.protocol),
+                out.cfg.port,
+                out.cfg.path,
+                out.cfg.sni
+            );
+            for w in &out.warnings {
+                text.push_str(&format!("  ⚠ {w}"));
+            }
+            if running {
+                text.push_str("  tersimpan — berlaku saat Start berikutnya");
+            }
+            Line::from(Span::styled(text, Style::default().fg(Color::Green)))
+        }
+        Err(e) => Line::from(Span::styled(format!("✗ {e}"), Style::default().fg(Color::Red))),
+    }
+}
+
+fn log_line_style(line: &str) -> Style {
+    let l = line.to_ascii_lowercase();
+    if l.contains("failed") || l.contains("restore failed") || l.contains("error") {
+        Style::default().fg(Color::Red)
+    } else {
+        Style::default()
+    }
+}
 
 /// Ring buffer of recent log lines (core sink + shell events).
 pub type LogRing = Arc<Mutex<VecDeque<String>>>;
@@ -162,40 +251,115 @@ pub fn upstream_lines(stats: &[EntryStats]) -> Vec<String> {
         .collect()
 }
 
-fn draw(f: &mut ratatui::Frame, bind: &str, st: &UiState, ring: &LogRing) {
-    let up_lines = upstream_lines(&st.stats);
+fn draw(
+    f: &mut ratatui::Frame,
+    bind: &str,
+    st: &UiState,
+    ring: &LogRing,
+    input: &Option<InputMode>,
+    selected: usize,
+) {
+    let width = f.area().width as usize;
+    let rows = upstream_rows(&st.rows, &st.stats, st.running && !st.pending_restart);
+    let mut up_lines: Vec<Line> = Vec::new();
+    if rows.is_empty() {
+        up_lines.push(Line::from(Span::styled(
+            "(tidak ada upstream — [A] tambah DNS, atau isi [[upstreams]] di config.toml)",
+            Style::default().fg(Color::DarkGray),
+        )));
+    } else {
+        for r in &rows {
+            let text = format_upstream_row(r, width, r.idx == selected);
+            let style = if r.idx == selected {
+                Style::default().fg(Color::Cyan)
+            } else if r.state == '✗' {
+                Style::default().fg(Color::Red)
+            } else if r.state == '◐' {
+                Style::default().fg(Color::Yellow)
+            } else {
+                Style::default()
+            };
+            up_lines.push(Line::from(Span::styled(text, style)));
+        }
+    }
+    let up_title = if st.pending_restart {
+        " Upstreams — berlaku saat restart "
+    } else {
+        " Upstreams "
+    };
+    let mut constraints = vec![
+        Constraint::Length(1),
+        Constraint::Length((up_lines.len() as u16 + 2).min(12)),
+    ];
+    if input.is_some() {
+        constraints.push(Constraint::Length(5));
+    }
+    constraints.push(Constraint::Min(3));
+    constraints.push(Constraint::Length(1));
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Length(up_lines.len() as u16 + 2),
-            Constraint::Min(3),
-            Constraint::Length(1),
-        ])
+        .constraints(constraints)
         .split(f.area());
 
-    let iface = st.iface.map(|i| i.to_string()).unwrap_or_else(|| "?".into());
-    let state = if st.running { "RUNNING" } else { "STOPPED" };
-    f.render_widget(
-        Paragraph::new(format!("MyDns | {bind} | iface {iface} | {state}")),
-        chunks[0],
-    );
+    f.render_widget(Paragraph::new(header_line(bind, st)), chunks[0]);
 
-    let up = Paragraph::new(up_lines.join("\n"))
-        .block(Block::default().title("Upstreams").borders(Borders::ALL));
+    let up = Paragraph::new(up_lines)
+        .block(Block::default().title(up_title).borders(Borders::ALL));
     f.render_widget(up, chunks[1]);
 
-    let inner_h = chunks[2].height.saturating_sub(2) as usize;
-    let tail: Vec<String> = {
+    let mut ci = 2;
+    if let Some(mode) = input {
+        let mut lines = vec![Line::from(vec![
+            Span::styled("> ", Style::default().fg(Color::Cyan)),
+            Span::raw(mode.text.clone()),
+            Span::styled(" ↵", Style::default().fg(Color::DarkGray)),
+        ])];
+        match &mode.error {
+            Some(e) => lines.push(Line::from(Span::styled(
+                format!("✗ {e}"),
+                Style::default().fg(Color::Red),
+            ))),
+            None => lines.push(preview_line(&mode.text, &st.rows, st.running)),
+        }
+        let add = Paragraph::new(lines)
+            .block(
+                Block::default()
+                    .title(" Add DNS ")
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::Cyan)),
+            )
+            .wrap(Wrap { trim: false });
+        f.render_widget(add, chunks[ci]);
+        let cursor_x = chunks[ci].x + 4 + mode.text.chars().count() as u16;
+        f.set_cursor_position((cursor_x, chunks[ci].y + 1));
+        ci += 1;
+    }
+
+    let inner_h = chunks[ci].height.saturating_sub(2) as usize;
+    let tail: Vec<Line> = {
         let q = ring.lock().unwrap();
         let skip = q.len().saturating_sub(inner_h.max(1));
-        q.iter().skip(skip).cloned().collect()
+        q.iter()
+            .skip(skip)
+            .map(|l| Line::from(Span::styled(l.clone(), log_line_style(l))))
+            .collect()
     };
-    let log = Paragraph::new(tail.join("\n"))
-        .block(Block::default().title("Log").borders(Borders::ALL));
-    f.render_widget(log, chunks[2]);
+    let log = Paragraph::new(tail)
+        .block(Block::default().title(" Log ").borders(Borders::ALL))
+        .wrap(Wrap { trim: false });
+    f.render_widget(log, chunks[ci]);
 
-    f.render_widget(Paragraph::new("[S] start/stop   [Q] quit"), chunks[3]);
+    let footer = if input.is_some() {
+        "[Enter] simpan   [Esc] batal"
+    } else if st.pending_restart && st.running {
+        "daftar berubah — berlaku saat restart · [S] start/stop   [A] add DNS   [Del] remove   [↑↓] select   [Q] quit"
+    } else {
+        "[S] start/stop   [A] add DNS   [Del] remove   [↑↓] select   [Q] quit"
+    };
+    f.render_widget(
+        Paragraph::new(Span::styled(footer, Style::default().fg(Color::DarkGray))),
+        chunks[ci + 1],
+    );
 }
 
 /// Restore-on-drop so a panic (or early `?`) never leaves the
@@ -230,11 +394,13 @@ pub fn run(
     let backend = CrosstermBackend::new(stdout());
     let mut terminal = Terminal::new(backend).map_err(|e| format!("create terminal: {e}"))?;
 
+    let mut input: Option<InputMode> = None;
+    let mut selected: usize = 0;
     loop {
         {
             let st = ui.lock().unwrap();
             terminal
-                .draw(|f| draw(f, &bind, &st, &ring))
+                .draw(|f| draw(f, &bind, &st, &ring, &input, selected))
                 .map_err(|e| format!("draw: {e}"))?;
         }
         match event::poll(Duration::from_millis(250)) {
@@ -242,14 +408,78 @@ pub fn run(
                 Ok(Event::Key(k)) if k.kind == KeyEventKind::Press => {
                     let ctrl_c = k.code == KeyCode::Char('c')
                         && k.modifiers.contains(KeyModifiers::CONTROL);
+                    if let Some(mode) = &mut input {
+                        match k.code {
+                            KeyCode::Esc => input = None,
+                            KeyCode::Enter => {
+                                let text = mode.text.clone();
+                                match mydns_core::upstream::parse_dns_url(&text) {
+                                    Ok(out) => {
+                                        let dup = {
+                                            let st = ui.lock().unwrap();
+                                            st.rows.iter().any(|r| {
+                                                mydns_core::upstream::same_upstream(r, &out.cfg)
+                                            })
+                                        };
+                                        if dup {
+                                            mode.error =
+                                                Some("sudah ada (duplicate)".into());
+                                        } else {
+                                            let _ = tx.send(Cmd::Add(out.cfg));
+                                            input = None;
+                                        }
+                                    }
+                                    Err(e) => mode.error = Some(e),
+                                }
+                            }
+                            KeyCode::Backspace => {
+                                mode.text.pop();
+                                mode.error = None;
+                            }
+                            KeyCode::Char(c) if !ctrl_c => {
+                                mode.text.push(c);
+                                mode.error = None;
+                            }
+                            _ if ctrl_c => {
+                                let _ = tx.send(Cmd::Quit);
+                                break;
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
                     match k.code {
                         KeyCode::Char('s') | KeyCode::Char('S') => {
-                            let running = ui.lock().unwrap().running;
-                            let _ = tx.send(if running {
-                                Cmd::Stop
-                            } else {
-                                Cmd::Start
+                            let (running, starting) = {
+                                let st = ui.lock().unwrap();
+                                (st.running, st.starting)
+                            };
+                            if !starting {
+                                let _ = tx.send(if running {
+                                    Cmd::Stop
+                                } else {
+                                    Cmd::Start
+                                });
+                            }
+                        }
+                        KeyCode::Char('a') | KeyCode::Char('A') => {
+                            input = Some(InputMode {
+                                text: String::new(),
+                                error: None,
                             });
+                        }
+                        KeyCode::Delete => {
+                            let n = ui.lock().unwrap().rows.len();
+                            if n > 0 {
+                                let _ = tx.send(Cmd::Remove(selected.min(n - 1)));
+                            }
+                        }
+                        KeyCode::Up => selected = selected.saturating_sub(1),
+                        KeyCode::Down => {
+                            let n = ui.lock().unwrap().rows.len();
+                            if n > 0 {
+                                selected = (selected + 1).min(n - 1);
+                            }
                         }
                         _ if ctrl_c => {
                             let _ = tx.send(Cmd::Quit);

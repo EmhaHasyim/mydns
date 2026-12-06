@@ -507,3 +507,11 @@ pub fn same_upstream(a: &UpstreamCfg, b: &UpstreamCfg) -> bool {
         && a.path == b.path
         && a.sni == b.sni
 }
+
+/// Fresh-config copy (resolved addr dropped, empty root store like
+/// `parse_dns_url`) for handing a row snapshot to `write_dns_list`.
+pub fn clone_upstream(c: &UpstreamCfg) -> UpstreamCfg {
+    parse_dns_url(&dns_url_for(c))
+        .expect("canonical URL must re-parse")
+        .cfg
+}
