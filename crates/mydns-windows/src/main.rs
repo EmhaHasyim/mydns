@@ -108,10 +108,6 @@ fn main() -> ExitCode {
     }
     push_log(
         &ring,
-        "mydns: NOTE this tool needs administrator privileges.".into(),
-    );
-    push_log(
-        &ring,
         "mydns: press S to start; stopping without Q can leave DNS at 127.0.0.1 (see header)"
             .into(),
     );
