@@ -14,6 +14,7 @@ use crossterm::terminal::{
 };
 use crossterm::{ExecutableCommand, QueueableCommand};
 use mydns_core::pool::EntryStats;
+use mydns_core::upstream::{Proto, UpstreamCfg};
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::widgets::{Block, Borders, Paragraph};
@@ -54,6 +55,88 @@ pub fn push_log(ring: &LogRing, line: String) {
     while q.len() > LOG_CAP {
         q.pop_front();
     }
+}
+
+/// One table row: config fields + stats joined BY INDEX into the
+/// running pool (spec builder-check #2 — EntryStats.label has no
+/// sni/path, so label-string joining is not enough). Rows beyond
+/// the running pool (edited since Start) show zeroes and state '—'.
+pub struct UpstreamRow {
+    pub idx: usize,
+    pub proto: Proto,
+    pub host: String,
+    pub port: u16,
+    pub sni: String,
+    pub ok: u64,
+    pub fail: u64,
+    pub attempts: u64,
+    pub state: char, // '●' healthy, '◐' cooldown, '✗' unresolved, '—' no stats
+}
+
+pub fn upstream_rows(
+    entries: &[UpstreamCfg],
+    stats: &[EntryStats],
+    running: bool,
+) -> Vec<UpstreamRow> {
+    entries
+        .iter()
+        .enumerate()
+        .map(|(i, e)| {
+            let s = if running { stats.get(i) } else { None };
+            let state = match s {
+                None => '—',
+                Some(s) if s.unresolved => '✗',
+                Some(s) if s.cooldown_active => '◐',
+                Some(s) if s.attempts > 0 => '●',
+                Some(_) => '—',
+            };
+            UpstreamRow {
+                idx: i,
+                proto: e.protocol,
+                host: e.host.clone(),
+                port: e.port,
+                sni: e.sni.clone(),
+                ok: s.map(|s| s.successes).unwrap_or(0),
+                fail: s.map(|s| s.failures).unwrap_or(0),
+                attempts: s.map(|s| s.attempts).unwrap_or(0),
+                state,
+            }
+        })
+        .collect()
+}
+
+fn proto_label(p: Proto) -> &'static str {
+    match p {
+        Proto::Doh => "DOH",
+        Proto::Dot => "DOT",
+        Proto::Doq => "DOQ",
+        Proto::Doh3 => "DOH3",
+    }
+}
+
+/// One table line. Columns shrink with terminal width: SNI (only
+/// when it differs from host) drops first, then the success rate —
+/// never cut a word in half. `selected` marks the row with `>`.
+pub fn format_upstream_row(r: &UpstreamRow, width: usize, selected: bool) -> String {
+    let marker = if selected { ">" } else { " " };
+    let mut line = format!(
+        "{} {:<2} {:<4} {:<24} {:<5}",
+        marker,
+        r.idx + 1,
+        proto_label(r.proto),
+        r.host,
+        r.port
+    );
+    if width >= 60 && r.sni != r.host {
+        line.push_str(&format!(" {:<24}", r.sni));
+    }
+    line.push_str(&format!(" ok={:<6} fail={:<6}", r.ok, r.fail));
+    if width >= 72 && r.attempts > 0 {
+        let pct = (r.ok * 100) / r.attempts.max(1);
+        line.push_str(&format!(" {:>3}%", pct));
+    }
+    line.push_str(&format!(" {}", r.state));
+    line
 }
 
 /// Pure mapping stats -> display lines (unit-tested below).
@@ -224,5 +307,72 @@ mod tests {
         let lines = upstream_lines(&[]);
         assert_eq!(lines.len(), 1);
         assert!(lines[0].contains("not running"), "{lines:?}");
+    }
+
+    fn cfg(proto: Proto, host: &str, port: u16, sni: &str) -> UpstreamCfg {
+        let scheme = match proto {
+            Proto::Doh => "https",
+            Proto::Dot => "tls",
+            Proto::Doq => "quic",
+            Proto::Doh3 => "h3",
+        };
+        let tail = if sni != host {
+            format!("?sni={sni}")
+        } else {
+            String::new()
+        };
+        mydns_core::upstream::parse_dns_url(&format!("{scheme}://{host}:{port}{tail}"))
+            .unwrap()
+            .cfg
+    }
+
+    #[test]
+    fn rows_join_by_index_not_label() {
+        // Two entries whose pool labels are identical shape-wise
+        // (both DoH 1.1.1.1:443): stats must stick to their INDEX.
+        let entries = vec![
+            cfg(Proto::Doh, "1.1.1.1", 443, "cloudflare-dns.com"),
+            cfg(Proto::Doh, "1.1.1.1", 443, "one.one.one.one"),
+        ];
+        let stats = vec![
+            stats("Doh 1.1.1.1:443", 9, 0, 9, false, false),
+            stats("Doh 1.1.1.1:443", 0, 4, 4, false, true),
+        ];
+        let rows = upstream_rows(&entries, &stats, true);
+        assert_eq!(rows[0].ok, 9);
+        assert_eq!(rows[0].state, '●');
+        assert_eq!(rows[1].fail, 4);
+        assert_eq!(rows[1].state, '◐');
+    }
+
+    #[test]
+    fn rows_stopped_and_extra() {
+        let entries = vec![cfg(Proto::Doq, "doh.tiar.app", 784, "doh.tiar.app")];
+        let rows = upstream_rows(&entries, &[], false);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].state, '—');
+        assert_eq!(rows[0].ok, 0);
+        // Running but a row beyond the pool stats (edited since Start):
+        let stats = vec![stats("Doq doh.tiar.app:784", 5, 0, 5, false, false)];
+        let entries2 = vec![
+            cfg(Proto::Doq, "doh.tiar.app", 784, "doh.tiar.app"),
+            cfg(Proto::Doh, "doh.tiar.app", 443, "doh.tiar.app"),
+        ];
+        let rows2 = upstream_rows(&entries2, &stats, true);
+        assert_eq!(rows2[1].state, '—');
+        assert_eq!(rows2[1].attempts, 0);
+    }
+
+    #[test]
+    fn row_format_columns_shrink() {
+        let e = cfg(Proto::Doh, "9.9.9.9", 443, "quad9.net");
+        let rows = upstream_rows(&[e], &[], false);
+        let wide = format_upstream_row(&rows[0], 100, true);
+        assert!(wide.starts_with('>'), "{wide}");
+        assert!(wide.contains("quad9.net"), "{wide}");
+        let narrow = format_upstream_row(&rows[0], 40, false);
+        assert!(!narrow.contains("quad9.net"), "SNI harus dibuang di layar sempit: {narrow}");
+        assert!(narrow.contains("9.9.9.9"), "{narrow}");
+        assert!(narrow.contains("DOH"), "{narrow}");
     }
 }
