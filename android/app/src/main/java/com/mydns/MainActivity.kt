@@ -25,7 +25,7 @@ class MainActivity : Activity() {
     private lateinit var statusView: TextView
     private lateinit var toggleButton: Button
     private lateinit var upstreamEdit: EditText
-    private lateinit var serviceRunning: Boolean
+    private var serviceRunning: Boolean = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)

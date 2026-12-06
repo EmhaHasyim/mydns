@@ -33,6 +33,7 @@ class MyDnsService : VpnService() {
         private const val TAG = "MyDnsService"
         private const val CHANNEL_ID = "mydns"
         private const val NOTIFICATION_ID = 1
+        const val EXTRA_CONFIG_PATH = "com.mydns.extra.CONFIG_PATH"
 
         init {
             System.loadLibrary("mydns_android")
@@ -129,6 +130,4 @@ class MyDnsService : VpnService() {
         }
         tun = null
     }
-
-    const val EXTRA_CONFIG_PATH = "com.mydns.extra.CONFIG_PATH"
 }
