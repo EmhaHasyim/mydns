@@ -292,10 +292,14 @@ pub fn load_dns_list(path: &Path) -> Result<Vec<crate::upstream::UpstreamCfg>, C
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        // Trailing comment: `url # note` — the URL itself never
-        // contains a space or `#` (fragments are rejected by the
-        // parser), so cutting at the first `#` is safe.
-        let entry = line.split('#').next().unwrap_or(line).trim();
+        // Trailing comment = whitespace before `#` (`url # note`):
+        // a URL token never contains a space, but `url#frag` must
+        // reach the parser (which rejects fragments loud), not be
+        // silently truncated to a valid-looking `url`.
+        let entry = match line.find(" #") {
+            Some(i) => line[..i].trim(),
+            None => line,
+        };
         if entry.is_empty() {
             continue;
         }

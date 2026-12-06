@@ -435,6 +435,9 @@ fn split_host_port(s: &str) -> Result<(String, Option<u16>), String> {
             .find(']')
             .ok_or_else(|| format!("IPv6 host {s:?} is missing the closing ]"))?;
         let host = &rest[..end];
+        if host.parse::<IpAddr>().is_err() {
+            return Err(format!("bracketed host {host:?} is not an IP address"));
+        }
         let after = &rest[end + 1..];
         if after.is_empty() {
             return Ok((host.to_string(), None));
@@ -445,9 +448,11 @@ fn split_host_port(s: &str) -> Result<(String, Option<u16>), String> {
         return Ok((host.to_string(), Some(parse_port(port_str)?)));
     }
     match s.rsplit_once(':') {
-        Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => {
+        Some((_, "")) => Err(format!("host {s:?} ends with ':' — port missing")),
+        Some((h, p)) if p.bytes().all(|b| b.is_ascii_digit()) => {
             Ok((h.to_string(), Some(parse_port(p)?)))
         }
+        Some((_, p)) => Err(format!("port {p:?} is not a number")),
         _ => Ok((s.to_string(), None)),
     }
 }
@@ -478,6 +483,11 @@ fn normalize_host(h: &str) -> Result<String, String> {
     if h.parse::<IpAddr>().is_ok() {
         return Ok(h.to_string());
     }
+    if h.contains(':') {
+        return Err(format!(
+            "host {h:?} contains ':' — use [ipv6]:port or write host:port"
+        ));
+    }
     Ok(h.to_ascii_lowercase())
 }
 
@@ -500,26 +510,42 @@ pub fn dns_url_for(cfg: &UpstreamCfg) -> String {
     if matches!(cfg.protocol, Proto::Doh | Proto::Doh3) {
         url.push_str(&cfg.path);
     }
-    if cfg.sni != cfg.host {
+    if !cfg.sni.eq_ignore_ascii_case(&cfg.host) {
         url.push_str(&format!("?sni={}", cfg.sni));
     }
     url
 }
 
-/// Duplicate identity for the Add-DNS duplicate check: the five
-/// fields that decide what actually runs.
+/// Duplicate identity for the Add-DNS duplicate check. Path counts
+/// only for Doh/Doh3 (it is ignored at runtime for Dot/Doq, so a
+/// TOML DoT row with a custom path must still dedupe); SNI compares
+/// case-insensitively (DNS names are case-insensitive).
 pub fn same_upstream(a: &UpstreamCfg, b: &UpstreamCfg) -> bool {
+    let path_eq = if matches!(a.protocol, Proto::Doh | Proto::Doh3) {
+        a.path == b.path
+    } else {
+        true
+    };
     a.protocol == b.protocol
         && a.host == b.host
         && a.port == b.port
-        && a.path == b.path
-        && a.sni == b.sni
+        && path_eq
+        && a.sni.eq_ignore_ascii_case(&b.sni)
 }
 
 /// Fresh-config copy (resolved addr dropped, empty root store like
 /// `parse_dns_url`) for handing a row snapshot to `write_dns_list`.
+/// Field copy, NOT a URL round-trip: TOML rows may carry values the
+/// canonical URL drops (DoT/DoQ custom path), and a panic here —
+/// while the caller holds the UI mutex — would kill both threads.
 pub fn clone_upstream(c: &UpstreamCfg) -> UpstreamCfg {
-    parse_dns_url(&dns_url_for(c))
-        .expect("canonical URL must re-parse")
-        .cfg
+    UpstreamCfg {
+        protocol: c.protocol,
+        host: c.host.clone(),
+        port: c.port,
+        path: c.path.clone(),
+        sni: c.sni.clone(),
+        addr: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        root_store: std::sync::Arc::new(rustls::RootCertStore::empty()),
+    }
 }

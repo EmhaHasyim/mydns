@@ -3,6 +3,7 @@
 //! builder-check precedence rules.
 
 use mydns_core::upstream::{dns_url_for, parse_dns_url, same_upstream, Proto};
+use mydns_core::config::load_dns_list;
 
 fn ok(input: &str) -> (Proto, String, u16, String, String) {
     let o = parse_dns_url(input).unwrap_or_else(|e| panic!("{input:?}: {e}"));
@@ -154,4 +155,33 @@ fn same_upstream_identity() {
     assert!(same_upstream(&a, &b));
     let c = parse_dns_url("doh.tiar.app:8443/custom").unwrap().cfg;
     assert!(!same_upstream(&a, &c));
+}
+
+#[test]
+fn reviewer_regressions() {
+    // Non-numeric port must error, not be absorbed into the host.
+    assert!(parse_dns_url("doh.tiar.app:abc").is_err());
+    assert!(parse_dns_url("doh.tiar.app:").is_err());
+    // Bracketed non-IP host must error.
+    assert!(parse_dns_url("tls://[notanip]:853").is_err());
+    // DoT rows differing only by (runtime-ignored) path still dedupe.
+    let dot_plain = parse_dns_url("dot.tiar.app").unwrap().cfg;
+    let mut dot_path = parse_dns_url("dot.tiar.app").unwrap().cfg;
+    dot_path.path = "/custom".into();
+    assert!(same_upstream(&dot_plain, &dot_path));
+    // SNI case-insensitive identity (host is lowercased, SNI kept).
+    let a = parse_dns_url("tls://8.8.8.8?sni=dns.google").unwrap().cfg;
+    let b = parse_dns_url("tls://8.8.8.8?sni=DNS.GOOGLE").unwrap().cfg;
+    assert!(same_upstream(&a, &b));
+}
+
+#[test]
+fn file_fragment_rejected_loud() {
+    let dir = std::env::temp_dir().join(format!("mydns-frag-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("mydns-dns.txt");
+    std::fs::write(&path, "doh.tiar.app#frag\n").unwrap();
+    let err = load_dns_list(&path).err().expect("fragment line must fail");
+    assert!(err.to_string().contains("line 1"), "got: {err}");
+    let _ = std::fs::remove_dir_all(&dir);
 }

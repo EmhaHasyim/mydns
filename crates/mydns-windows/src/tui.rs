@@ -49,6 +49,10 @@ pub struct UiState {
     /// panel/footer say it applies at the next Start, and stats
     /// are NOT joined onto changed rows.
     pub pending_restart: bool,
+    /// Initial effective-list load failed; rows are empty because
+    /// of the error, not because the list is empty. Add/Remove
+    /// refuse to persist in this state (seeding would truncate).
+    pub rows_broken: bool,
     /// Set when a Stop/Quit restore failed; main reports it after the
     /// terminal is restored and exits nonzero (never silent).
     pub final_restore_error: Option<String>,
@@ -123,13 +127,28 @@ fn preview_line(input: &str, rows: &[UpstreamCfg], running: bool) -> Line<'stati
                     Style::default().fg(Color::Red),
                 ));
             }
-            let mut text = format!(
-                "✓ {} · {} · {} · SNI {}",
-                proto_label(out.cfg.protocol),
-                out.cfg.port,
-                out.cfg.path,
-                out.cfg.sni
-            );
+            // Path shown only where it applies (Doh/Doh3): for
+            // Dot/Doq the canonical form omits it, so printing
+            // the default /dns-query would mislead.
+            let mut text = if matches!(
+                out.cfg.protocol,
+                mydns_core::upstream::Proto::Doh | mydns_core::upstream::Proto::Doh3
+            ) {
+                format!(
+                    "✓ {} · {} · {} · SNI {}",
+                    proto_label(out.cfg.protocol),
+                    out.cfg.port,
+                    out.cfg.path,
+                    out.cfg.sni
+                )
+            } else {
+                format!(
+                    "✓ {} · {} · SNI {}",
+                    proto_label(out.cfg.protocol),
+                    out.cfg.port,
+                    out.cfg.sni
+                )
+            };
             for w in &out.warnings {
                 text.push_str(&format!("  ⚠ {w}"));
             }
@@ -164,7 +183,7 @@ pub fn new_log_ring() -> LogRing {
 }
 
 pub fn push_log(ring: &LogRing, line: String) {
-    let mut q = ring.lock().unwrap();
+    let mut q = ring.lock().unwrap_or_else(|e| e.into_inner());
     q.push_back(line);
     while q.len() > LOG_CAP {
         q.pop_front();
@@ -285,6 +304,13 @@ fn draw(
     selected: usize,
 ) {
     let width = f.area().width as usize;
+    // Reclamp: after deleting the last selected row, `selected`
+    // can equal len — highlight the new last row instead of none.
+    let selected = if st.rows.is_empty() {
+        0
+    } else {
+        selected.min(st.rows.len() - 1)
+    };
     let rows = upstream_rows(&st.rows, &st.stats, st.running && !st.pending_restart);
     let mut up_lines: Vec<Line> = Vec::new();
     if rows.is_empty() {
@@ -354,14 +380,18 @@ fn draw(
             )
             .wrap(Wrap { trim: false });
         f.render_widget(add, chunks[ci]);
-        let cursor_x = chunks[ci].x + 4 + mode.text.chars().count() as u16;
+        // Text starts after border + "> " = x+3; chars().count()
+        // is not display width for wide chars — clamp inside panel.
+        let inner_w = chunks[ci].width.saturating_sub(2);
+        let cursor_x = (chunks[ci].x + 3 + mode.text.chars().count() as u16)
+            .min(chunks[ci].x + 1 + inner_w.saturating_sub(1));
         f.set_cursor_position((cursor_x, chunks[ci].y + 1));
         ci += 1;
     }
 
     let inner_h = chunks[ci].height.saturating_sub(2) as usize;
     let tail: Vec<Line> = {
-        let q = ring.lock().unwrap();
+        let q = ring.lock().unwrap_or_else(|e| e.into_inner());
         let skip = q.len().saturating_sub(inner_h.max(1));
         q.iter()
             .skip(skip)
@@ -418,7 +448,7 @@ pub fn run(bind: String, tx: mpsc::Sender<Cmd>, ui: SharedUi, ring: LogRing) -> 
     let mut selected: usize = 0;
     loop {
         {
-            let st = ui.lock().unwrap();
+            let st = ui.lock().unwrap_or_else(|e| e.into_inner());
             terminal
                 .draw(|f| draw(f, &bind, &st, &ring, &input, selected))
                 .map_err(|e| format!("draw: {e}"))?;
@@ -436,7 +466,7 @@ pub fn run(bind: String, tx: mpsc::Sender<Cmd>, ui: SharedUi, ring: LogRing) -> 
                                 match mydns_core::upstream::parse_dns_url(&text) {
                                     Ok(out) => {
                                         let dup = {
-                                            let st = ui.lock().unwrap();
+                                            let st = ui.lock().unwrap_or_else(|e| e.into_inner());
                                             st.rows.iter().any(|r| {
                                                 mydns_core::upstream::same_upstream(r, &out.cfg)
                                             })
@@ -470,7 +500,7 @@ pub fn run(bind: String, tx: mpsc::Sender<Cmd>, ui: SharedUi, ring: LogRing) -> 
                     match k.code {
                         KeyCode::Char('s') | KeyCode::Char('S') => {
                             let (running, starting) = {
-                                let st = ui.lock().unwrap();
+                                let st = ui.lock().unwrap_or_else(|e| e.into_inner());
                                 (st.running, st.starting)
                             };
                             if !starting {
@@ -484,14 +514,14 @@ pub fn run(bind: String, tx: mpsc::Sender<Cmd>, ui: SharedUi, ring: LogRing) -> 
                             });
                         }
                         KeyCode::Delete => {
-                            let n = ui.lock().unwrap().rows.len();
+                            let n = ui.lock().unwrap_or_else(|e| e.into_inner()).rows.len();
                             if n > 0 {
                                 let _ = tx.send(Cmd::Remove(selected.min(n - 1)));
                             }
                         }
                         KeyCode::Up => selected = selected.saturating_sub(1),
                         KeyCode::Down => {
-                            let n = ui.lock().unwrap().rows.len();
+                            let n = ui.lock().unwrap_or_else(|e| e.into_inner()).rows.len();
                             if n > 0 {
                                 selected = (selected + 1).min(n - 1);
                             }

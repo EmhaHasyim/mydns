@@ -131,17 +131,25 @@ fn main() -> ExitCode {
     // First Add/Remove seeds the WHOLE effective list into the file
     // (spec #2) so TOML entries are never silently lost.
     let initial_rows = effective_rows(&config_path);
-    match &initial_rows {
+    let rows_broken = match &initial_rows {
         Ok(rows) => {
             push_log(&ring, format!("mydns: {} upstream(s) loaded", rows.len()));
+            false
         }
-        Err(e) => push_log(&ring, format!("mydns: dns list: {e}")),
-    }
+        Err(e) => {
+            push_log(&ring, format!("mydns: dns list: {e}"));
+            true
+        }
+    };
 
     let ui: SharedUi = Arc::new(Mutex::new(Default::default()));
     {
         let mut u = ui.lock().unwrap();
         u.rows = initial_rows.unwrap_or_default();
+        // ponytail: rows empty because the load FAILED (not because
+        // the list is empty) — Add/Remove must refuse to persist
+        // (would seed the file with a truncated list, spec #2).
+        u.rows_broken = rows_broken;
     }
     let (tx, rx) = mpsc::channel::<Cmd>();
     let core_thread = spawn_core_thread(config_path, rx, ui.clone(), ring.clone());
@@ -189,7 +197,7 @@ fn spawn_core_thread(
                     if core.is_none() {
                         ui.lock().unwrap().starting = true;
                         match start_sequence(&rt, &config_path, &ring, &mut iface_cache) {
-                            Ok((handle, iface, old_servers)) => {
+                            Ok((handle, iface, old_servers, started_rows)) => {
                                 push_log(
                                     &ring,
                                     format!(
@@ -203,6 +211,8 @@ fn spawn_core_thread(
                                     u.starting = false;
                                     u.pending_restart = false;
                                     u.iface = Some(iface);
+                                    u.rows = started_rows;
+                                    u.rows_broken = false;
                                     u.stats = handle.pool_stats();
                                     u.final_restore_error = None;
                                 }
@@ -218,7 +228,14 @@ fn spawn_core_thread(
                 }
                 Ok(Cmd::Add(cfg)) => {
                     let mut u = ui.lock().unwrap();
-                    if u.rows
+                    if u.rows_broken {
+                        drop(u);
+                        push_log(
+                            &ring,
+                            "mydns: add refused — dns list failed to load at startup (fix config/file, restart)".into(),
+                        );
+                    } else if u
+                        .rows
                         .iter()
                         .any(|r| mydns_core::upstream::same_upstream(r, &cfg))
                     {
@@ -226,27 +243,46 @@ fn spawn_core_thread(
                         push_log(&ring, "mydns: add: sudah ada (duplicate)".into());
                     } else {
                         u.rows.push(cfg);
-                        let rows: Vec<_> = u
+                        let snapshot: Vec<_> = u
                             .rows
                             .iter()
                             .map(mydns_core::upstream::clone_upstream)
                             .collect();
+                        let was_pending = u.pending_restart;
                         if core.is_some() {
                             u.pending_restart = true;
                         }
                         drop(u);
-                        persist_dns_list(&dns_path, &rows, &ring);
+                        if let Err(e) = mydns_core::config::write_dns_list(&dns_path, &snapshot) {
+                            // Roll back: UI must never show a list
+                            // that is not on disk (next Start reloads
+                            // disk and the edit would silently vanish).
+                            let mut u = ui.lock().unwrap();
+                            u.rows.pop();
+                            u.pending_restart = was_pending;
+                            drop(u);
+                            push_log(&ring, format!("mydns: FAILED to save mydns-dns.txt: {e} — change rolled back"));
+                        } else {
+                            push_log(&ring, format!("mydns: saved {} upstream(s) to mydns-dns.txt", snapshot.len()));
+                        }
                     }
                 }
                 Ok(Cmd::Remove(idx)) => {
                     let mut u = ui.lock().unwrap();
-                    if idx < u.rows.len() {
+                    if u.rows_broken {
+                        drop(u);
+                        push_log(
+                            &ring,
+                            "mydns: remove refused — dns list failed to load at startup (fix config/file, restart)".into(),
+                        );
+                    } else if idx < u.rows.len() {
                         let removed = u.rows.remove(idx);
-                        let rows: Vec<_> = u
+                        let snapshot: Vec<_> = u
                             .rows
                             .iter()
                             .map(mydns_core::upstream::clone_upstream)
                             .collect();
+                        let was_pending = u.pending_restart;
                         if core.is_some() {
                             u.pending_restart = true;
                         }
@@ -258,7 +294,15 @@ fn spawn_core_thread(
                                 mydns_core::upstream::dns_url_for(&removed)
                             ),
                         );
-                        persist_dns_list(&dns_path, &rows, &ring);
+                        if let Err(e) = mydns_core::config::write_dns_list(&dns_path, &snapshot) {
+                            let mut u = ui.lock().unwrap();
+                            u.rows.insert(idx, removed);
+                            u.pending_restart = was_pending;
+                            drop(u);
+                            push_log(&ring, format!("mydns: FAILED to save mydns-dns.txt: {e} — change rolled back"));
+                        } else {
+                            push_log(&ring, format!("mydns: saved {} upstream(s) to mydns-dns.txt", snapshot.len()));
+                        }
                     }
                 }
                 Ok(Cmd::Stop) => {
@@ -299,7 +343,7 @@ fn start_sequence(
     config_path: &str,
     ring: &LogRing,
     iface_cache: &mut Option<u32>,
-) -> Result<(CoreHandle, u32, Vec<String>), String> {
+) -> Result<(CoreHandle, u32, Vec<String>, Vec<mydns_core::upstream::UpstreamCfg>), String> {
     let mut cfg =
         mydns_core::config::load(Path::new(config_path)).map_err(|e| format!("config: {e}"))?;
     // mydns-dns.txt, if present and non-empty, replaces the TOML
@@ -317,6 +361,17 @@ fn start_sequence(
         cfg.upstreams = file_rows;
     }
     let mut cfg = Some(cfg);
+    // Snapshot of the exact list handed to the pool (after the
+    // file override above) — returned so the UI panel resyncs to
+    // the pool that actually started, never to a stale list joined
+    // by index onto wrong rows (reviewer Important).
+    let started_rows: Vec<_> = cfg
+        .as_ref()
+        .expect("cfg present")
+        .upstreams
+        .iter()
+        .map(mydns_core::upstream::clone_upstream)
+        .collect();
 
     let ifindex = match iface_cache {
         Some(i) => *i,
@@ -370,7 +425,7 @@ fn start_sequence(
             _ => unreachable!("plan_start only yields Record/Set/Start"),
         }
     }
-    Ok((handle.expect("StartCore ran"), ifindex, old_servers))
+    Ok((handle.expect("StartCore ran"), ifindex, old_servers, started_rows))
 }
 
 /// Ordered stop: core shutdown first, DNS restore ALWAYS (even if
@@ -437,19 +492,6 @@ fn effective_rows(config_path: &str) -> Result<Vec<mydns_core::upstream::Upstrea
     Ok(cfg.upstreams)
 }
 
-fn persist_dns_list(
-    path: &std::path::Path,
-    rows: &[mydns_core::upstream::UpstreamCfg],
-    ring: &LogRing,
-) {
-    match mydns_core::config::write_dns_list(path, rows) {
-        Ok(()) => push_log(
-            ring,
-            format!("mydns: saved {} upstream(s) to mydns-dns.txt", rows.len()),
-        ),
-        Err(e) => push_log(ring, format!("mydns: FAILED to save mydns-dns.txt: {e}")),
-    }
-}
 
 /// `HH:MM:SS ` prefix for NEW sink lines only (ring lines from
 /// `push_log` elsewhere stay unstamped — spec §3, timestamps only

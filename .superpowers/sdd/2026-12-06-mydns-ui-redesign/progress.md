@@ -28,3 +28,11 @@ Minor (deferred): none.
 - cargo fmt reformatted 12 out-of-scope files → reverted via git checkout (only redesign files + README kept formatted).
 - Final verify at c40a9b3+fmt+README: cargo test --workspace = 20 suites ok 0 failed; clippy --workspace -D warnings clean.
 - NOT verified: live TUI eyeball (needs interactive console + admin); Android UI (phase 2, parser locked for reuse).
+
+## Whole-branch review (del_mxbsnpr0_5yx4) — Critical/Important fixed, Minor fixed
+- Critical: persist-failure rollback (Add pop / Remove re-insert + pending restore); clone_upstream field-copy (no expect panic under UI mutex).
+- Important: start_sequence returns started_rows → UI resyncs rows to pool actually started; rows_broken flag refuses persist after failed initial load; non-numeric/empty port = parse error; bracketed non-IP rejected; colon-host rejected; TUI locks poison-tolerant (unwrap_or_else into_inner, 7 sites).
+- Minor: cursor x+3 + clamp; selected reclamp in draw; preview omits path for Dot/Doq; dns_url_for/same_upstream SNI case-insensitive + DoT/DoQ path-insensitive dedupe; load_dns_list cuts comments only at " #" (fragment lines fail loud).
+- Regression tests: reviewer_regressions + file_fragment_rejected_loud (dns_url_check now 7 tests).
+- Deferred (minor, accepted): wide-char cursor width; write_dns_list rename-over-existing on Windows still unverified empirically; live TUI eyeball needs user console+admin.
+- Final: clippy -D warnings clean; workspace 20 suites ok.
