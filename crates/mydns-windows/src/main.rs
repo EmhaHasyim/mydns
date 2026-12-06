@@ -31,11 +31,10 @@ async fn main() -> ExitCode {
 }
 
 async fn run() -> Result<(), String> {
-    let config_path = std::env::args().nth(1).ok_or_else(|| {
-        "usage: mydns-windows <config.toml>".to_string()
-    })?;
-    let cfg = config::load(Path::new(&config_path))
-        .map_err(|e| format!("config: {e}"))?;
+    let config_path = std::env::args()
+        .nth(1)
+        .ok_or_else(|| "usage: mydns-windows <config.toml>".to_string())?;
+    let cfg = config::load(Path::new(&config_path)).map_err(|e| format!("config: {e}"))?;
     let mut cfg = Some(cfg);
 
     // Execute plan_start step by step (§Review Focus #4 ordering).
@@ -55,19 +54,37 @@ async fn run() -> Result<(), String> {
                 old_servers = dns::current_dns_servers(iface_index)?;
                 println!("mydns: current DNS: {old_servers:?}");
             }
-            Step::SetDns { iface_index, server } => {
+            Step::SetDns {
+                iface_index,
+                server,
+            } => {
                 dns::set_dns(iface_index, &server)?;
                 println!("mydns: DNS -> {server} on interface {iface_index}");
             }
             Step::StartCore => {
                 let c = cfg.take().expect("StartCore appears once in plan_start");
-                core = Some(
-                    mydns_core::start(c)
-                        .await
-                        .map_err(|e| format!("start core: {e}"))?,
-                );
-                let addr = core.as_ref().unwrap().local_addr();
-                println!("mydns: core listening on {addr} — Ctrl-C to stop");
+                // P0 rollback: SetDns already pointed this interface at
+                // 127.0.0.1. If the core cannot start (e.g. port 53 taken),
+                // restore the recorded servers NOW — returning the error
+                // bare would strand the machine without working DNS.
+                match mydns_core::start(c).await {
+                    Ok(h) => {
+                        core = Some(h);
+                        let addr = core.as_ref().unwrap().local_addr();
+                        println!("mydns: core listening on {addr} — Ctrl-C to stop");
+                    }
+                    Err(e) => {
+                        let restore = dns::restore_dns(ifindex, &old_servers)
+                            .map(|()| format!("DNS restored to {old_servers:?}"))
+                            .unwrap_or_else(|re| {
+                                format!(
+                                    "DNS RESTORE FAILED ({re}); reset manually: \
+                                     Set-DnsClientServerAddress -InterfaceIndex {ifindex} -ResetServerAddresses"
+                                )
+                            });
+                        return Err(format!("start core: {e}; {restore}"));
+                    }
+                }
             }
             _ => unreachable!("plan_start only yields Record/Set/Start"),
         }
@@ -77,16 +94,18 @@ async fn run() -> Result<(), String> {
     let _ = tokio::signal::ctrl_c().await;
 
     // plan_stop: shutdown first, restore ALWAYS (even if shutdown errors).
-    let mut shutdown_failed = false;
     let mut restore_error: Option<String> = None;
-    for step in plan_stop(ifindex, &old_servers, shutdown_failed) {
+    for step in plan_stop(ifindex, &old_servers) {
         match step {
             Step::ShutdownCore => {
                 if let Some(c) = core.take() {
                     c.shutdown().await;
                 }
             }
-            Step::RestoreDns { iface_index, servers } => {
+            Step::RestoreDns {
+                iface_index,
+                servers,
+            } => {
                 if let Err(e) = dns::restore_dns(iface_index, &servers) {
                     restore_error = Some(e);
                 }
@@ -94,7 +113,6 @@ async fn run() -> Result<(), String> {
             _ => unreachable!("plan_stop only yields Shutdown/Restore"),
         }
     }
-    let _ = shutdown_failed;
 
     match restore_error {
         Some(e) => Err(format!(

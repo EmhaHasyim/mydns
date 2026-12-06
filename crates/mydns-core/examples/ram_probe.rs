@@ -6,7 +6,9 @@ use std::time::Duration;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    let path = std::env::args().nth(1).expect("usage: ram_probe <config.toml>");
+    let path = std::env::args()
+        .nth(1)
+        .expect("usage: ram_probe <config.toml>");
     let cfg = mydns_core::config::load(&PathBuf::from(path)).unwrap();
     let core = mydns_core::start(cfg).await.unwrap();
     eprintln!("listening {}", core.local_addr());

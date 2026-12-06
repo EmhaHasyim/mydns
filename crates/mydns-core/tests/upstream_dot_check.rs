@@ -6,7 +6,7 @@
 //!
 //! ponytail: sertifikat fixture dibuat sekali via openssl (SAN localhost /
 //! example.test / 127.0.0.1); bukan rcgen — tanpa dependency dev tambahan
-//! selain rustls-pemfile untuk membaca PEM.
+//! selain parser PEM lokal (pem.rs) untuk membaca PEM.
 
 use std::net::SocketAddr;
 
@@ -87,7 +87,7 @@ fn client_cfg(addr: SocketAddr) -> mydns_core::upstream::UpstreamCfg {
     mydns_core::upstream::UpstreamCfg {
         protocol: mydns_core::upstream::Proto::Dot,
         host: "127.0.0.1".into(),
-        addr: None,
+        addr: std::sync::Arc::new(std::sync::Mutex::new(None)),
         port: addr.port(),
         path: "/dns-query".into(),
         sni: "localhost".into(),
@@ -110,7 +110,10 @@ async fn dot_echo_roundtrip_and_keepalive() {
     up.keepalive_ping().await.expect("keepalive DoT");
     // grup ternegosiasi tercatat sebagai string terstruktur, bukan klaim PQ
     let g = up.negotiated_group();
-    assert!(g.as_ref().is_none_or(|s| s.starts_with("tls:")), "grup: {g:?}");
+    assert!(
+        g.as_ref().is_none_or(|s| s.starts_with("tls:")),
+        "grup: {g:?}"
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -122,7 +125,10 @@ async fn dot_lazy_redial_after_silent_close() {
     // percobaan pertama boleh gagal (dial ke koneksi yang ditutup) atau berhasil
     // bila redial internal menanganinya; yang wajib: query berikutnya berhasil.
     let _ = up.query(&q).await;
-    let resp = up.query(&q).await.expect("setelah close, redial lazy harus berhasil");
+    let resp = up
+        .query(&q)
+        .await
+        .expect("setelah close, redial lazy harus berhasil");
     assert_eq!(resp, wire_response(&q));
 }
 
@@ -136,7 +142,7 @@ async fn dot_dead_server_is_error_not_panic() {
     let cfg = mydns_core::upstream::UpstreamCfg {
         protocol: mydns_core::upstream::Proto::Dot,
         host: "127.0.0.1".into(),
-        addr: None,
+        addr: std::sync::Arc::new(std::sync::Mutex::new(None)),
         port,
         path: "/dns-query".into(),
         sni: "localhost".into(),

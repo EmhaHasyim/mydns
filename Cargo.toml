@@ -1,3 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["crates/mydns-core", "crates/mydns-windows", "crates/mydns-android"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"

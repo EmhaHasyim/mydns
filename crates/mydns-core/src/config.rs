@@ -2,10 +2,11 @@
 //! bentuk persis §6 — `[[upstreams]]` berulang + `[keepalive]`.
 //!
 //! ponytail: tanpa `serde`/`toml`. File ini hanya membaca 6 key string/int
-//! yang dikenal; key tak dikenal diabaikan, baris tak dikenal = error.
+//! yang dikenal; key tak dikenal *ditolak* (error berbaris), baris tak
+//! dikenal = error.
 //! Upgrade path: crate `toml` bila config pengguna nyata butuh fitur penuh.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::time::Duration;
 
@@ -37,7 +38,8 @@ pub struct Config {
     pub keepalive_interval: Duration,
     /// Local listen address for UDP+TCP (`[server] bind`, §6). Default
     /// `127.0.0.1:53`; tests use `127.0.0.1:0` for an ephemeral port.
-    pub bind_addr: String,
+    /// Validated as a `SocketAddr` at load time — no silent fallback later.
+    pub bind_addr: SocketAddr,
 }
 
 pub fn load(path: &Path) -> Result<Config, CfgError> {
@@ -48,7 +50,7 @@ pub fn load(path: &Path) -> Result<Config, CfgError> {
 pub fn load_str(text: &str) -> Result<Config, CfgError> {
     let mut upstreams: Vec<PendingUpstream> = Vec::new();
     let mut keepalive_secs: u64 = 30; // §7 spec default
-    let mut bind_addr: String = "127.0.0.1:53".into();
+    let mut bind_addr: SocketAddr = "127.0.0.1:53".parse().expect("static default bind");
     enum Section {
         Upstream(PendingUpstream),
         Keepalive,
@@ -66,7 +68,10 @@ pub fn load_str(text: &str) -> Result<Config, CfgError> {
             if let Some(Section::Upstream(p)) = section.take() {
                 upstreams.push(p);
             }
-            section = Some(Section::Upstream(PendingUpstream::default()));
+            section = Some(Section::Upstream(PendingUpstream {
+                line: line_no,
+                ..Default::default()
+            }));
             continue;
         }
         if line == "[keepalive]" {
@@ -88,13 +93,13 @@ pub fn load_str(text: &str) -> Result<Config, CfgError> {
         })?;
         match &mut section {
             Some(Section::Upstream(p)) => {
-                set_upstream_field(p, key, &value)
-                    .map_err(|m| CfgError::Parse(line_no, m))?;
+                set_upstream_field(p, key, value).map_err(|m| CfgError::Parse(line_no, m))?;
             }
             Some(Section::Keepalive) => {
                 if key == "interval_secs" {
-                    keepalive_secs = parse_u64(&value)
-                        .ok_or_else(|| CfgError::Parse(line_no, "interval_secs must be an integer".into()))?;
+                    keepalive_secs = parse_u64(value).ok_or_else(|| {
+                        CfgError::Parse(line_no, "interval_secs must be an integer".into())
+                    })?;
                 } else {
                     return Err(CfgError::Parse(
                         line_no,
@@ -104,8 +109,12 @@ pub fn load_str(text: &str) -> Result<Config, CfgError> {
             }
             Some(Section::Server) => {
                 if key == "bind" {
-                    bind_addr = unquote(value)
-                        .ok_or_else(|| CfgError::Parse(line_no, "bind must be a quoted string".into()))?;
+                    let raw = unquote(value).ok_or_else(|| {
+                        CfgError::Parse(line_no, "bind must be a quoted string".into())
+                    })?;
+                    bind_addr = raw.parse().map_err(|_| {
+                        CfgError::Parse(line_no, format!("bind must be host:port, got: {raw:?}"))
+                    })?;
                 } else {
                     return Err(CfgError::Parse(
                         line_no,
@@ -125,6 +134,9 @@ pub fn load_str(text: &str) -> Result<Config, CfgError> {
         upstreams.push(p);
     }
 
+    if upstreams.is_empty() {
+        return Err(CfgError::Parse(1, "no [[upstreams]] configured".into()));
+    }
     let built = upstreams
         .into_iter()
         .map(|p| p.build())
@@ -139,6 +151,8 @@ pub fn load_str(text: &str) -> Result<Config, CfgError> {
 
 #[derive(Default)]
 struct PendingUpstream {
+    /// Line of the `[[upstreams]]` header — errors point there, not line 0.
+    line: usize,
     protocol: Option<Proto>,
     host: Option<String>,
     port: Option<u16>,
@@ -148,18 +162,19 @@ struct PendingUpstream {
 
 impl PendingUpstream {
     fn build(self) -> Result<crate::upstream::UpstreamCfg, CfgError> {
+        let line = self.line;
         let protocol = self
             .protocol
-            .ok_or_else(|| CfgError::Parse(0, "[[upstreams]] missing protocol".into()))?;
+            .ok_or_else(|| CfgError::Parse(line, "[[upstreams]] missing protocol".into()))?;
         let host = self
             .host
-            .ok_or_else(|| CfgError::Parse(0, "[[upstreams]] missing host".into()))?;
+            .ok_or_else(|| CfgError::Parse(line, "[[upstreams]] missing host".into()))?;
         let host_is_ip = host.parse::<IpAddr>().is_ok();
         let sni = match self.sni {
             Some(s) => s,
             None if host_is_ip => {
                 return Err(CfgError::Parse(
-                    0,
+                    line,
                     "sni is required when host is an IP literal".into(),
                 ))
             }
@@ -171,7 +186,7 @@ impl PendingUpstream {
             port: self.port.unwrap_or(443),
             path: self.path.unwrap_or_else(|| "/dns-query".into()),
             sni,
-            addr: None,
+            addr: std::sync::Arc::new(std::sync::Mutex::new(None)),
             // Filled by the pool (Task 6) with webpki-roots. Empty store =
             // "not yet configured"; DoT/DoH dial will fail loudly until then.
             root_store: std::sync::Arc::new(rustls::RootCertStore::empty()),
@@ -182,7 +197,7 @@ impl PendingUpstream {
 fn set_upstream_field(p: &mut PendingUpstream, key: &str, value: &str) -> Result<(), String> {
     match key {
         "protocol" => {
-            let value = unquote(value).unwrap_or_else(|| value.to_string());
+            let value = unquote(value).ok_or("protocol must be a quoted string")?;
             p.protocol = Some(match value.as_str() {
                 "doh" => Proto::Doh,
                 "doh3" => Proto::Doh3,
@@ -212,7 +227,7 @@ fn set_upstream_field(p: &mut PendingUpstream, key: &str, value: &str) -> Result
             p.sni = Some(unquote(value).ok_or("sni must be a quoted string")?);
             Ok(())
         }
-        _other => Ok(()), // ponytail: unknown upstream keys ignored (forward-compat)
+        other => Err(format!("unknown upstream key: {other:?}")),
     }
 }
 

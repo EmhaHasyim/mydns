@@ -19,11 +19,16 @@ pub fn spawn(pool: Arc<Pool>, every: Duration) -> Option<tokio::task::JoinHandle
         // First tick fires immediately in tokio; skip it — nothing to probe
         // until connections exist from real queries.
         tick.tick().await;
+        let mut prev_summary: Option<Vec<(String, u64, u64)>> = None;
         loop {
             tick.tick().await;
             let failures = pool.keepalive_pass().await;
             if failures > 0 {
                 eprintln!("mydns: keepalive failures: {failures} (marked dead, lazy redial)");
+            }
+            // Tahap 5: periodic counter summary, only on change.
+            if let Some(line) = pool.stats_summary(&mut prev_summary) {
+                eprintln!("{line}");
             }
         }
     }))

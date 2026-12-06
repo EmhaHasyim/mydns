@@ -1,0 +1,25 @@
+# MyDns config example (§6). Copy to config.toml, edit, then run:
+#   mydns-windows config.toml        (as Administrator)
+# Keys with unknown names are rejected, so typos fail loudly at startup.
+
+# DoH to Cloudflare (1.1.1.1). `sni` is required when host is an IP literal.
+[[upstreams]]
+protocol = "doh"
+host = "1.1.1.1"
+sni = "cloudflare-dns.com"
+port = 443 # optional, default 443
+path = "/dns-query" # optional, default "/dns-query" (DoH/DoH3 only)
+
+# More upstreams are tried in order when the previous one fails.
+# Hostnames are resolved at startup via 1.1.1.1 / 8.8.8.8 (bootstrap);
+# sni defaults to the hostname.
+# [[upstreams]]
+# protocol = "dot"
+# host = "dns.google"
+# port = 853
+
+[keepalive]
+interval_secs = 30 # optional; 0 disables keepalive entirely
+
+[server]
+bind = "127.0.0.1:53" # UDP+TCP localhost; port 53 needs Administrator/root

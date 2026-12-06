@@ -37,8 +37,13 @@ pub fn jni_start(config_path: &str) -> bool {
         return false;
     }
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
-    let started = std::sync::Arc::new((StdMutex::new(false), StdMutex::new(false)));
-    let started_flag = started.clone();
+    // Startup handshake replaces the old 50×10ms poll: the thread reports
+    // Ok/Err over this channel, and jni_start blocks on it with a generous
+    // timeout (bootstrap can take seconds per upstream). STOP_TX is stored
+    // BEFORE waiting, so a timeout can still signal the thread (oneshot
+    // buffers the value) and join it — the old poll held stop_tx in this
+    // frame while joining, which deadlocked on slow starts.
+    let (started_tx, started_rx) = std::sync::mpsc::channel::<bool>();
     let handle = std::thread::spawn(move || {
         let rt = match tokio::runtime::Builder::new_current_thread()
             .enable_time()
@@ -48,6 +53,7 @@ pub fn jni_start(config_path: &str) -> bool {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("mydns-android: runtime build failed: {e}");
+                let _ = started_tx.send(false);
                 return;
             }
         };
@@ -56,35 +62,32 @@ pub fn jni_start(config_path: &str) -> bool {
                 Ok(c) => c,
                 Err(e) => {
                     eprintln!("mydns-android: core start failed: {e}");
+                    let _ = started_tx.send(false);
                     return;
                 }
             };
-            {
-                let mut s = started_flag.0.lock().unwrap();
-                *s = true;
-            }
+            let _ = started_tx.send(true);
             let _ = stop_rx.await;
             core.shutdown().await;
-            let mut s = started_flag.1.lock().unwrap();
-            *s = true;
         });
     });
     *state = Some(handle);
+    *STOP_TX.lock().unwrap_or_else(|p| p.into_inner()) = Some(stop_tx);
     drop(state);
-    // Wait briefly for the thread to report startup so Kotlin gets a
-    // truthful Boolean. ponytail: poll 50×10ms = 500ms ceiling.
-    for _ in 0..50 {
-        {
-            let s = started.0.lock().unwrap();
-            if *s {
-                *STOP_TX.lock().unwrap_or_else(|p| p.into_inner()) = Some(stop_tx);
-                return true;
-            }
+    // 30s ceiling: bootstrap tries up to 2 fallbacks × 3s per upstream,
+    // sequentially — slow-but-progressing starts must not be killed at 500ms.
+    match started_rx.recv_timeout(std::time::Duration::from_secs(30)) {
+        Ok(true) => true,
+        Ok(false) => {
+            jni_stop();
+            false
         }
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        Err(_) => {
+            eprintln!("mydns-android: startup timed out; stopping");
+            jni_stop();
+            false
+        }
     }
-    jni_stop();
-    false
 }
 
 /// Stop the core. Safe to call when not running (no-op), safe twice.

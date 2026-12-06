@@ -13,9 +13,15 @@ use rustls::NamedGroup;
 /// by the test below, upgrade path is to drop it when a test shows the default
 /// already puts the hybrid group first.
 pub fn crypto_provider() -> Arc<CryptoProvider> {
-    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
-    provider.kx_groups = reorder_pq_first(provider.kx_groups);
-    Arc::new(provider)
+    use std::sync::OnceLock;
+    static PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
+    PROVIDER
+        .get_or_init(|| {
+            let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+            provider.kx_groups = reorder_pq_first(provider.kx_groups);
+            Arc::new(provider)
+        })
+        .clone()
 }
 
 /// Move `X25519MLKEM768` to the front of the client's offered key-exchange
@@ -23,7 +29,10 @@ pub fn crypto_provider() -> Arc<CryptoProvider> {
 fn reorder_pq_first(
     mut groups: Vec<&'static dyn SupportedKxGroup>,
 ) -> Vec<&'static dyn SupportedKxGroup> {
-    if let Some(pos) = groups.iter().position(|g| g.name() == NamedGroup::X25519MLKEM768) {
+    if let Some(pos) = groups
+        .iter()
+        .position(|g| g.name() == NamedGroup::X25519MLKEM768)
+    {
         let g = groups.remove(pos);
         groups.insert(0, g);
     }

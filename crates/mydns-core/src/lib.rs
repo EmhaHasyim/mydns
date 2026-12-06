@@ -3,6 +3,7 @@ pub mod config;
 pub mod dns_wire;
 pub mod keepalive;
 pub mod local_server;
+pub mod pem;
 pub mod pool;
 pub mod pq;
 pub mod upstream;
@@ -17,8 +18,6 @@ use pool::Pool;
 pub enum CoreError {
     /// Local bind failed (address in use, permission — port 53 needs admin/root).
     Bind(String),
-    /// QUIC endpoint creation failed.
-    Quic(String),
     /// Pool bootstrap failures are per-entry (see pool.rs); this is total failure.
     Bootstrap(String),
 }
@@ -27,7 +26,6 @@ impl std::fmt::Display for CoreError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             CoreError::Bind(m) => write!(f, "bind: {m}"),
-            CoreError::Quic(m) => write!(f, "quic: {m}"),
             CoreError::Bootstrap(m) => write!(f, "bootstrap: {m}"),
         }
     }
@@ -37,18 +35,25 @@ impl std::error::Error for CoreError {}
 /// Start the core: build pool (bootstrap + one QUIC endpoint), bind local
 /// UDP+TCP server, spawn keepalive loop (if interval > 0).
 pub async fn start(config: Config) -> Result<CoreHandle, CoreError> {
-    let pool = Pool::build(config.upstreams, bootstrap::FALLBACK_DNS)
-        .await
-        .map_err(|e| CoreError::Bootstrap(e.to_string()))?;
+    // bind_addr is Copy; read it before upstreams keepalive move out.
+    let bind_addr = config.bind_addr;
+    let keepalive_interval = config.keepalive_interval;
+    let pool = Pool::build(
+        config.upstreams,
+        bootstrap::FALLBACK_DNS,
+        keepalive_interval,
+    )
+    .await
+    .map_err(|e| CoreError::Bootstrap(e.to_string()))?;
     let pool = Arc::new(pool);
-    let server = local_server::LocalServer::bind(pool.clone(), &config.bind_addr)
+    let server = local_server::LocalServer::bind(pool.clone(), bind_addr)
         .await
         .map_err(|e| CoreError::Bind(e.to_string()))?;
-    let keepalive_task = keepalive::spawn(pool.clone(), config.keepalive_interval);
+    let keepalive_task = keepalive::spawn(pool.clone(), keepalive_interval);
     Ok(CoreHandle {
         server: Some(server),
         keepalive_task,
-        bind_addr: config.bind_addr.parse().unwrap_or_else(|_| "127.0.0.1:53".parse().unwrap()),
+        bind_addr,
     })
 }
 

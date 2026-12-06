@@ -6,11 +6,19 @@
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
-    RecordCurrentDns { iface_index: u32 },
-    SetDns { iface_index: u32, server: String },
+    RecordCurrentDns {
+        iface_index: u32,
+    },
+    SetDns {
+        iface_index: u32,
+        server: String,
+    },
     StartCore,
     ShutdownCore,
-    RestoreDns { iface_index: u32, servers: Vec<String> },
+    RestoreDns {
+        iface_index: u32,
+        servers: Vec<String>,
+    },
 }
 
 /// Startup: record current DNS → point interface at localhost → start core.
@@ -19,17 +27,23 @@ pub enum Step {
 pub fn plan_start(iface_index: u32) -> Vec<Step> {
     vec![
         Step::RecordCurrentDns { iface_index },
-        Step::SetDns { iface_index, server: "127.0.0.1".into() },
+        Step::SetDns {
+            iface_index,
+            server: "127.0.0.1".into(),
+        },
         Step::StartCore,
     ]
 }
 
 /// Shutdown: core first, then restore — restore is unconditional,
-/// including when shutdown "failed". `shutdown_failed` is accepted so
-/// callers cannot forget the parameter; it never changes the plan.
-pub fn plan_stop(iface_index: u32, old_servers: &[String], _shutdown_failed: bool) -> Vec<Step> {
+/// including when shutdown "failed". (No flag needed: `shutdown()` is
+/// infallible, and the restore step below always runs regardless.)
+pub fn plan_stop(iface_index: u32, old_servers: &[String]) -> Vec<Step> {
     vec![
         Step::ShutdownCore,
-        Step::RestoreDns { iface_index, servers: old_servers.to_vec() },
+        Step::RestoreDns {
+            iface_index,
+            servers: old_servers.to_vec(),
+        },
     ]
 }

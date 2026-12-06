@@ -76,10 +76,7 @@ async fn spawn_doh_echo_server(status: u16) -> SocketAddr {
                                 .body(())
                                 .unwrap()
                         } else {
-                            http::Response::builder()
-                                .status(status)
-                                .body(())
-                                .unwrap()
+                            http::Response::builder().status(status).body(()).unwrap()
                         };
                         let mut send = match responder.send_response(resp, false) {
                             Ok(s) => s,
@@ -102,7 +99,7 @@ fn doh_cfg(addr: SocketAddr) -> mydns_core::upstream::UpstreamCfg {
     mydns_core::upstream::UpstreamCfg {
         protocol: mydns_core::upstream::Proto::Doh,
         host: "127.0.0.1".into(),
-        addr: None,
+        addr: std::sync::Arc::new(std::sync::Mutex::new(None)),
         port: addr.port(),
         path: "/dns-query".into(),
         sni: "localhost".into(),
@@ -122,7 +119,10 @@ async fn doh_echo_roundtrip_and_keepalive() {
     assert_eq!(resp2, resp);
     up.keepalive_ping().await.expect("keepalive DoH");
     let g = up.negotiated_group();
-    assert!(g.as_ref().is_none_or(|s| s.starts_with("tls:")), "grup: {g:?}");
+    assert!(
+        g.as_ref().is_none_or(|s| s.starts_with("tls:")),
+        "grup: {g:?}"
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -136,6 +136,70 @@ async fn doh_non200_is_http_error() {
     }
 }
 
+/// Like `spawn_doh_echo_server` but the body is fixed `body_len` zero
+/// bytes (Tahap 4 oversized-body test): a hostile DoH upstream must not
+/// be able to OOM the client by streaming an unbounded body.
+async fn spawn_doh_bigbody_server(body_len: usize) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (certs, key) = common::load_test_cert_key();
+    let acceptor = common::tls_acceptor(certs, key);
+    tokio::spawn(async move {
+        loop {
+            let (sock, _) = match listener.accept().await {
+                Ok(v) => v,
+                Err(_) => return,
+            };
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let tls = match acceptor.accept(sock).await {
+                    Ok(s) => s,
+                    Err(_) => return,
+                };
+                let mut conn = match h2::server::handshake(tls).await {
+                    Ok(c) => c,
+                    Err(_) => return,
+                };
+                loop {
+                    let req = match conn.next().await {
+                        Some(Ok(v)) => v,
+                        _ => return,
+                    };
+                    tokio::spawn(async move {
+                        let (_req, mut responder) = req;
+                        let resp = http::Response::builder()
+                            .status(200)
+                            .header("content-length", body_len.to_string())
+                            .body(())
+                            .unwrap();
+                        let mut send = match responder.send_response(resp, false) {
+                            Ok(s) => s,
+                            Err(_) => return,
+                        };
+                        // Chunked: one huge DATA frame would trip h2's
+                        // max-frame/flow-control instead of reaching the
+                        // client's body accumulator.
+                        let chunk = 8192usize;
+                        let mut sent = 0usize;
+                        while sent < body_len {
+                            let n = chunk.min(body_len - sent);
+                            let last = sent + n >= body_len;
+                            if send
+                                .send_data(bytes::Bytes::from(vec![0u8; n]), last)
+                                .is_err()
+                            {
+                                return;
+                            }
+                            sent += n;
+                        }
+                    });
+                }
+            });
+        }
+    });
+    addr
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn doh_dead_server_is_error_not_panic() {
     use mydns_core::upstream::{DohUpstream, Upstream};
@@ -145,4 +209,19 @@ async fn doh_dead_server_is_error_not_panic() {
     let up = DohUpstream::new(doh_cfg(SocketAddr::from(([127, 0, 0, 1], port))));
     let r = up.query(&wire_query()).await;
     assert!(r.is_err(), "server mati harus Err, bukan panic/hang");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn doh_oversized_body_is_badframe_not_oom() {
+    use mydns_core::upstream::{DohUpstream, UpError, Upstream};
+    // 70000 > 65535 cap: client must reject with BadFrame promptly,
+    // not accumulate an unbounded body.
+    let addr = spawn_doh_bigbody_server(70_000).await;
+    let up = DohUpstream::new(doh_cfg(addr));
+    match up.query(&wire_query()).await {
+        Err(UpError::BadFrame(m)) => {
+            assert!(m.contains("65535"), "error harus menyebut cap: {m}");
+        }
+        other => panic!("harap BadFrame(oversized), dapat: {other:?}"),
+    }
 }

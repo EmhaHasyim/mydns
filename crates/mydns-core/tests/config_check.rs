@@ -59,7 +59,10 @@ host = "1.1.1.1"
 protocol = "doh"
 host = "1.1.1.1"
 "#;
-    assert!(load_str(no_sni).is_err(), "host IP literal tanpa sni harus ditolak");
+    assert!(
+        load_str(no_sni).is_err(),
+        "host IP literal tanpa sni harus ditolak"
+    );
 }
 
 #[test]

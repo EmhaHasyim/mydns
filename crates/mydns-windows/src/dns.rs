@@ -42,13 +42,23 @@ pub fn current_dns_servers(iface_index: u32) -> Result<Vec<String>, String> {
     if s.is_empty() {
         Ok(Vec::new())
     } else {
-        Ok(s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())
+        Ok(s.split(',')
+            .map(|x| x.trim().to_string())
+            .filter(|x| !x.is_empty())
+            .collect())
     }
 }
 
 /// Point the interface DNS at `server` (127.0.0.1).
 pub fn set_dns(iface_index: u32, server: &str) -> Result<(), String> {
-    let script = format!("Set-DnsClientServerAddress -InterfaceIndex {iface_index} -ServerAddresses '{server}'");
+    // Validate before interpolating into a PowerShell script: a stray quote
+    // in a server string would break (or inject into) the command.
+    server
+        .parse::<std::net::IpAddr>()
+        .map_err(|_| format!("invalid DNS server address: {server:?}"))?;
+    let script = format!(
+        "Set-DnsClientServerAddress -InterfaceIndex {iface_index} -ServerAddresses '{server}'"
+    );
     run_ps(&script)?;
     Ok(())
 }
@@ -56,14 +66,22 @@ pub fn set_dns(iface_index: u32, server: &str) -> Result<(), String> {
 /// Restore DNS: previous servers if any, else reset to automatic.
 pub fn restore_dns(iface_index: u32, servers: &[String]) -> Result<(), String> {
     if servers.is_empty() {
-        run_ps(&format!("Set-DnsClientServerAddress -InterfaceIndex {iface_index} -ResetServerAddresses"))?;
+        run_ps(&format!(
+            "Set-DnsClientServerAddress -InterfaceIndex {iface_index} -ResetServerAddresses"
+        ))?;
     } else {
+        for s in servers {
+            s.parse::<std::net::IpAddr>()
+                .map_err(|_| format!("invalid DNS server address: {s:?}"))?;
+        }
         let list = servers
             .iter()
             .map(|s| format!("'{s}'"))
             .collect::<Vec<_>>()
             .join(",");
-        run_ps(&format!("Set-DnsClientServerAddress -InterfaceIndex {iface_index} -ServerAddresses {list}"))?;
+        run_ps(&format!(
+            "Set-DnsClientServerAddress -InterfaceIndex {iface_index} -ServerAddresses {list}"
+        ))?;
     }
     Ok(())
 }
