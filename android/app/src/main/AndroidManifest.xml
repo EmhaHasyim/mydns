@@ -1,21 +1,31 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- MyDns v1: DNS-only VpnService. Consent dialog = VpnService.prepare()
-     standard flow (the Activity/UI that calls prepare() is out of v1 scope;
-     this manifest only declares the service + permissions it needs). -->
+<!-- MyDns v1: DNS-only VpnService + minimal launcher Activity
+     (MainActivity: consent, start/stop, upstream list edit). -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.mydns">
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <application
         android:label="MyDns"
-        android:theme="@android:style/Theme.Material">
+        android:theme="@android:style/Theme.Material.Light.NoActionBar">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
 
         <service
             android:name=".MyDnsService"
             android:permission="android.permission.BIND_VPN_SERVICE"
-            android:foregroundServiceType=""
+            android:foregroundServiceType="specialUse"
             android:exported="false">
             <intent-filter>
                 <action android:name="android.net.VpnService" />
@@ -23,6 +33,9 @@
             <meta-data
                 android:name="android.net.VpnService.SUPPORTS_ALWAYS_ON_VPN"
                 android:value="true" />
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="DNS-only VPN: routes device DNS to the local encrypted forwarder" />
         </service>
     </application>
 </manifest>

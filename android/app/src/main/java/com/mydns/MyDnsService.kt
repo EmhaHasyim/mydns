@@ -1,7 +1,12 @@
 package com.mydns
 
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.net.VpnService
+import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.util.Log
 
@@ -26,6 +31,8 @@ class MyDnsService : VpnService() {
 
     companion object {
         private const val TAG = "MyDnsService"
+        private const val CHANNEL_ID = "mydns"
+        private const val NOTIFICATION_ID = 1
 
         init {
             System.loadLibrary("mydns_android")
@@ -40,6 +47,10 @@ class MyDnsService : VpnService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val configPath = intent?.getStringExtra(EXTRA_CONFIG_PATH)
             ?: filesDir.absolutePath + "/config.toml"
+
+        // startForegroundService (from MainActivity) requires this
+        // promptly on Android 12+, before any slow native start.
+        startForegroundCompat()
 
         if (!nativeStart(configPath)) {
             Log.e(TAG, "core failed to start with config=$configPath")
@@ -73,6 +84,25 @@ class MyDnsService : VpnService() {
         // tear down the route.
         Log.i(TAG, "running: DNS-only TUN up, core on 127.0.0.1 (fd not read)")
         return START_STICKY
+    }
+
+    private fun startForegroundCompat() {
+        val manager = getSystemService(NotificationManager::class.java)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            manager.createNotificationChannel(
+                NotificationChannel(CHANNEL_ID, "MyDns", NotificationManager.IMPORTANCE_LOW)
+            )
+        }
+        val notification = Notification.Builder(this, CHANNEL_ID)
+            .setContentTitle("MyDns berjalan")
+            .setContentText("DNS lokal aktif — semua query lewat upstream terenkripsi (PQC)")
+            .setSmallIcon(android.R.drawable.stat_sys_upload_done)
+            .build()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
     }
 
     override fun onRevoke() {

@@ -1,0 +1,40 @@
+plugins {
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.android'
+}
+
+android {
+    namespace 'com.mydns'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId 'com.mydns'
+        minSdk 26
+        targetSdk 35
+        versionCode 1
+        versionName '0.1.0'
+
+        // Only arm64-v8a is shipped; the .so is built by cargo outside
+        // Gradle (see ../README-ANDROID.md) into src/main/jniLibs/.
+        ndk { abiFilters 'arm64-v8a' }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    kotlinOptions {
+        jvmTarget = '17'
+    }
+}
+
+dependencies {
+    // No AndroidX/Compose on purpose: framework widgets only, so the APK
+    // builds with just the platform SDK and stays tiny.
+}
