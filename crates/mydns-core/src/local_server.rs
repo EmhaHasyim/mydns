@@ -103,7 +103,7 @@ async fn udp_loop(sock: UdpSocket, pool: Arc<Pool>, permits: Arc<Semaphore>) {
         let permit = match permits.clone().try_acquire_owned() {
             Ok(p) => p,
             Err(_) => {
-                eprintln!("mydns: local UDP saturated ({MAX_INFLIGHT} in flight), dropping packet from {peer}");
+                crate::log!("mydns: local UDP saturated ({MAX_INFLIGHT} in flight), dropping packet from {peer}");
                 continue;
             }
         };

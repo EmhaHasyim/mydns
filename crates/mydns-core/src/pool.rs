@@ -223,7 +223,7 @@ impl Pool {
             match crate::bootstrap::resolve_host(&cfg.host, fallback_dns).await {
                 Ok(ip) => cfg.set_addr(ip),
                 Err(e) => {
-                    eprintln!("mydns: bootstrap failed for {label}: {e}; entry unresolved (retries on keepalive tick)");
+                    crate::log!("mydns: bootstrap failed for {label}: {e}; entry unresolved (retries on keepalive tick)");
                     breaker.unresolved = true;
                 }
             }
@@ -290,13 +290,13 @@ impl Pool {
                     entry.record_failure();
                     // Operator-visible (Tahap 5): upstream label + reason,
                     // instead of the failure vanishing into SERVFAIL.
-                    eprintln!("mydns: upstream {} failed: {e}", entry.label);
+                    crate::log!("mydns: upstream {} failed: {e}", entry.label);
                     last_err = format!("{}: {e}", entry.label);
                     continue;
                 }
                 Err(_) => {
                     entry.record_failure();
-                    eprintln!(
+                    crate::log!(
                         "mydns: upstream {} failed: query timeout ({}s)",
                         entry.label,
                         QUERY_TIMEOUT.as_secs()
@@ -318,7 +318,7 @@ impl Pool {
                 }
                 Err(e) => {
                     entry.record_failure();
-                    eprintln!(
+                    crate::log!(
                         "mydns: upstream {} failed: invalid response ({e:?})",
                         entry.label
                     );
@@ -412,22 +412,22 @@ fn production_root_store() -> Arc<rustls::RootCertStore> {
                 let list = crate::pem::certs(&pem);
                 let mut added = 0;
                 if list.is_empty() {
-                    eprintln!("mydns: MYDNS_EXTRA_ROOT no certs parsed ({path})");
+                    crate::log!("mydns: MYDNS_EXTRA_ROOT no certs parsed ({path})");
                 }
                 for c in list {
                     // A bad cert must never panic the process
                     // (Tahap 3): log and continue with the rest.
                     if let Err(e) = store.add(c) {
-                        eprintln!("mydns: MYDNS_EXTRA_ROOT cert rejected ({path}): {e}");
+                        crate::log!("mydns: MYDNS_EXTRA_ROOT cert rejected ({path}): {e}");
                         continue;
                     }
                     added += 1;
                 }
                 if added > 0 {
-                    eprintln!("mydns: MYDNS_EXTRA_ROOT added {added} root(s) from {path}");
+                    crate::log!("mydns: MYDNS_EXTRA_ROOT added {added} root(s) from {path}");
                 }
             }
-            Err(e) => eprintln!("mydns: MYDNS_EXTRA_ROOT unreadable ({path}): {e}"),
+            Err(e) => crate::log!("mydns: MYDNS_EXTRA_ROOT unreadable ({path}): {e}"),
         }
     }
     Arc::new(store)

@@ -50,7 +50,7 @@ impl DotUpstream {
     async fn dial(&self) -> Result<tokio_rustls::client::TlsStream<TcpStream>, UpError> {
         let (tls, group) = dial_tls_tcp(&self.cfg, &[b"dot"]).await?;
         if let Some(g) = group {
-            eprintln!("mydns: upstream {:?} {}:{} negotiated {g}", self.cfg.protocol, self.cfg.host, self.cfg.port);
+            crate::log!("mydns: upstream {:?} {}:{} negotiated {g}", self.cfg.protocol, self.cfg.host, self.cfg.port);
             *self.group.lock().await = Some(g);
         }
         Ok(tls)

@@ -14,6 +14,33 @@ use std::sync::Arc;
 use config::Config;
 use pool::Pool;
 
+/// Optional log sink (UI hosts register one): every `log!` line is
+/// also pushed here. Registration is one-shot for the process;
+/// without a sink, logging is stderr-only (v1 behavior).
+static LOG_SINK: std::sync::OnceLock<Arc<dyn Fn(String) + Send + Sync>> =
+    std::sync::OnceLock::new();
+
+/// Register the log sink. Only the first call takes effect.
+pub fn set_log_sink(f: impl Fn(String) + Send + Sync + 'static) {
+    let _ = LOG_SINK.set(Arc::new(f));
+}
+
+pub(crate) fn emit_log(line: String) {
+    eprintln!("{line}");
+    if let Some(sink) = LOG_SINK.get() {
+        sink(line);
+    }
+}
+
+// Core log line (UI design Tugas 2): format once, stderr always,
+// sink additionally when registered. Replaces bare `eprintln!`.
+macro_rules! log {
+    ($($t:tt)*) => {
+        crate::emit_log(format!($($t)*))
+    };
+}
+pub(crate) use log;
+
 #[derive(Debug)]
 pub enum CoreError {
     /// Local bind failed (address in use, permission — port 53 needs admin/root).
@@ -53,6 +80,7 @@ pub async fn start(config: Config) -> Result<CoreHandle, CoreError> {
     Ok(CoreHandle {
         server: Some(server),
         keepalive_task,
+        pool,
         bind_addr,
     })
 }
@@ -60,6 +88,7 @@ pub async fn start(config: Config) -> Result<CoreHandle, CoreError> {
 pub struct CoreHandle {
     server: Option<local_server::LocalServer>,
     keepalive_task: Option<tokio::task::JoinHandle<()>>,
+    pool: Arc<Pool>,
     bind_addr: SocketAddr,
 }
 
@@ -77,6 +106,12 @@ impl CoreHandle {
             .as_ref()
             .map(|s| s.tcp_addr())
             .unwrap_or(self.bind_addr)
+    }
+
+    /// Per-upstream counters snapshot (attempts/successes/failures,
+    /// unresolved/cooldown flags) for UI hosts (Tahap 5 counters).
+    pub fn pool_stats(&self) -> Vec<pool::EntryStats> {
+        self.pool.stats()
     }
 
     /// Stop server + keepalive. Upstream connections are dropped with the
