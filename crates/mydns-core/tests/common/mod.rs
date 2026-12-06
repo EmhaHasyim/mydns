@@ -41,3 +41,24 @@ pub fn tls_acceptor(
         .expect("test cert/key");
     tokio_rustls::TlsAcceptor::from(Arc::new(cfg))
 }
+
+/// Classical-only acceptor (X25519 + SECP256R1, no ML-KEM): proves the
+/// PQC-only client refuses a non-PQ server instead of downgrading.
+#[allow(dead_code)]
+pub fn tls_acceptor_classical_only(
+    certs: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+) -> tokio_rustls::TlsAcceptor {
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = vec![
+        rustls::crypto::aws_lc_rs::kx_group::X25519,
+        rustls::crypto::aws_lc_rs::kx_group::SECP256R1,
+    ];
+    let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .expect("versions")
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .expect("test cert/key");
+    tokio_rustls::TlsAcceptor::from(Arc::new(cfg))
+}

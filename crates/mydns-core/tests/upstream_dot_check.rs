@@ -110,9 +110,10 @@ async fn dot_echo_roundtrip_and_keepalive() {
     up.keepalive_ping().await.expect("keepalive DoT");
     // grup ternegosiasi tercatat sebagai string terstruktur, bukan klaim PQ
     let g = up.negotiated_group();
-    assert!(
-        g.as_ref().is_none_or(|s| s.starts_with("tls:")),
-        "grup: {g:?}"
+    assert_eq!(
+        g.as_deref(),
+        Some("tls:X25519MLKEM768"),
+        "server PQ lokal harus menegosiasikan grup hybrid pertama"
     );
 }
 
@@ -151,4 +152,59 @@ async fn dot_dead_server_is_error_not_panic() {
     let up = DotUpstream::new(cfg);
     let r: Result<Vec<u8>, UpError> = up.query(&wire_query()).await;
     assert!(r.is_err(), "server mati harus Err, bukan panic/hang");
+}
+
+/// Server hasil spawn di atas hanya bisa dibuat dengan acceptor PQ;
+/// untuk kasus classical-only kita butuh listener sendiri.
+#[tokio::test(flavor = "current_thread")]
+async fn dot_refuses_classical_only_server() {
+    use mydns_core::upstream::{DotUpstream, Upstream};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (certs, key) = common::load_test_cert_key();
+    let acceptor = common::tls_acceptor_classical_only(certs, key);
+    tokio::spawn(async move {
+        loop {
+            let (sock, _) = match listener.accept().await {
+                Ok(v) => v,
+                Err(_) => return,
+            };
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                // Handshake harus gagal di acceptor (client menolak grup
+                // klasik); bila lolos, baca/balas seperti echo biasa.
+                let mut tls = match acceptor.accept(sock).await {
+                    Ok(s) => s,
+                    Err(_) => return,
+                };
+                loop {
+                    let mut lenb = [0u8; 2];
+                    if tls.read_exact(&mut lenb).await.is_err() {
+                        return;
+                    }
+                    let n = u16::from_be_bytes(lenb) as usize;
+                    let mut buf = vec![0u8; n];
+                    if tls.read_exact(&mut buf).await.is_err() {
+                        return;
+                    }
+                    let resp = wire_response(&buf);
+                    let lb = (resp.len() as u16).to_be_bytes();
+                    if tls.write_all(&lb).await.is_err() || tls.write_all(&resp).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+
+    let up = DotUpstream::new(client_cfg(addr));
+    let r = up.query(&wire_query()).await;
+    assert!(
+        r.is_err(),
+        "klien PQC-only harus menolak server klasik-only, dapat {r:?}"
+    );
+    assert!(
+        up.negotiated_group().is_none(),
+        "tidak boleh ada grup ternegosiasi dari handshake yang ditolak"
+    );
 }

@@ -177,6 +177,15 @@ async fn doq_echo_roundtrip_and_keepalive() {
 
     up.keepalive_ping().await.expect("ping on live conn");
 
+    // Grup kx ternegosiasi harus terbaca dari handshake data quinn
+    // (feature __rustls-post-quantum-test) — server PQ lokal
+    // menegosiasikan grup hybrid pertama.
+    assert_eq!(
+        up.negotiated_group().as_deref(),
+        Some("tls:X25519MLKEM768"),
+        "DoQ harus melaporkan grup PQ ternegosiasi"
+    );
+
     // server records negotiated ALPN via handshake data — we only assert a
     // QUIC connection exists here (close_reason None).
     assert!(up.connection_closed_reason().is_none());
@@ -210,6 +219,11 @@ async fn doh3_echo_roundtrip_and_keepalive() {
     let resp = up.query(&q).await.expect("doh3 echo");
     assert_eq!(&resp[0..2], &[0x30, 0x30]);
     up.keepalive_ping().await.expect("ping on live h3 conn");
+    assert_eq!(
+        up.negotiated_group().as_deref(),
+        Some("tls:X25519MLKEM768"),
+        "DoH3 harus melaporkan grup PQ ternegosiasi"
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]

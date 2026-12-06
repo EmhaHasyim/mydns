@@ -17,12 +17,12 @@ use super::{
 // Task 5: DoQ + DoH3 over ONE shared quinn::Endpoint (pool creates it once).
 //
 // ponytail ceilings (deliberate, §9 evidence honest):
-// - quinn CANNOT report the negotiated kx group in a normal build
-//   (`HandshakeData.negotiated_key_exchange_group` is behind
-//   `__rustls-post-quantum-test` in quinn-proto): negotiated_group() for
-//   DoQ/DoH3 returns None. Server-side PQ support is [UNVERIFIED] until
-//   Task 9 — upgrade path: enable that quinn-proto feature or read group
-//   from rustls connection state directly.
+// - The negotiated kx group IS reported for DoQ/DoH3: quinn feature
+//   `__rustls-post-quantum-test` exposes
+//   `HandshakeData.negotiated_key_exchange_group`, read in `dial_quic`
+//   and stored per upstream like DoT/DoH. The feature ALSO enables
+//   rustls `prefer-post-quantum` — harmless here because our provider
+//   already restricts groups to the two PQ hybrids.
 // - keepalive_ping for QUIC = check `close_reason()` only; actual wire
 //   keepalive is TransportConfig::keep_alive_interval (QUIC PING frames),
 //   set by the endpoint builder. Never dials (§7 spec).
@@ -71,16 +71,25 @@ async fn dial_quic(
     cfg: &UpstreamCfg,
     alpn: &[&[u8]],
     keepalive_interval: Duration,
-) -> Result<quinn::Connection, UpError> {
+) -> Result<(quinn::Connection, Option<String>), UpError> {
     let addr = SocketAddr::new(cfg.dial_addr()?, cfg.port);
     let client_cfg = quic_client_config(&cfg.root_store, alpn, keepalive_interval)?;
     let connecting = endpoint
         .connect_with(client_cfg, addr, &cfg.sni)
         .map_err(|e| UpError::Dial(format!("quic connect: {e}")))?;
-    timeout(DIAL_TIMEOUT, connecting)
+    let conn = timeout(DIAL_TIMEOUT, connecting)
         .await
         .map_err(|_| UpError::Dial("quic handshake timeout".into()))?
-        .map_err(|e| UpError::Dial(format!("quic handshake: {e}")))
+        .map_err(|e| UpError::Dial(format!("quic handshake: {e}")))?;
+    Ok((conn.clone(), negotiated_group_label(&conn)))
+}
+
+/// Negotiated kx group label (`tls:<group>`) from quinn handshake data,
+/// `None` until the handshake data is ready (it is, right after connect).
+fn negotiated_group_label(conn: &quinn::Connection) -> Option<String> {
+    let data = conn.handshake_data()?;
+    let hd = data.downcast::<quinn::crypto::rustls::HandshakeData>().ok()?;
+    Some(format!("tls:{:?}", hd.negotiated_key_exchange_group))
 }
 
 /// DNS-over-QUIC (RFC 9250): one bidirectional stream per query, wire bytes
@@ -96,6 +105,7 @@ pub struct DoqUpstream {
     endpoint: quinn::Endpoint,
     keepalive_interval: Duration,
     conn: AsyncMutex<Option<quinn::Connection>>,
+    group: std::sync::Mutex<Option<String>>,
     gen: AtomicU64,
 }
 
@@ -106,6 +116,7 @@ impl DoqUpstream {
             endpoint,
             keepalive_interval,
             conn: AsyncMutex::new(None),
+            group: std::sync::Mutex::new(None),
             gen: AtomicU64::new(0),
         }
     }
@@ -122,15 +133,23 @@ impl DoqUpstream {
     async fn take_conn(&self) -> Result<(quinn::Connection, u64), UpError> {
         let mut guard = self.conn.lock().await;
         if guard.is_none() {
-            *guard = Some(
-                dial_quic(
-                    &self.endpoint,
-                    &self.cfg,
-                    &[b"doq"],
-                    self.keepalive_interval,
-                )
-                .await?,
-            );
+            let (conn, group) = dial_quic(
+                &self.endpoint,
+                &self.cfg,
+                &[b"doq"],
+                self.keepalive_interval,
+            )
+            .await?;
+            if let Some(g) = &group {
+                crate::log!(
+                    "mydns: upstream {:?} {}:{} negotiated {g}",
+                    self.cfg.protocol,
+                    self.cfg.host,
+                    self.cfg.port
+                );
+            }
+            *self.group.lock().unwrap() = group;
+            *guard = Some(conn);
         }
         Ok((guard.as_ref().expect("just dialed").clone(), self.gen.load(Ordering::SeqCst)))
     }
@@ -204,7 +223,7 @@ impl Upstream for DoqUpstream {
     }
 
     fn negotiated_group(&self) -> Option<String> {
-        None // ponytail: quinn hides the kx group in normal builds (see header)
+        self.group.try_lock().ok().and_then(|g| g.clone())
     }
 }
 
@@ -226,6 +245,7 @@ pub struct Doh3Upstream {
     // closes them (H3_CLOSED_CRITICAL_STREAM on next request). Keep it.
     h3_conn: AsyncMutex<Option<h3::client::Connection<h3_quinn::Connection, bytes::Bytes>>>,
     sender: AsyncMutex<Option<h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>>>,
+    group: std::sync::Mutex<Option<String>>,
     gen: AtomicU64,
 }
 
@@ -237,6 +257,7 @@ impl Doh3Upstream {
             keepalive_interval,
             h3_conn: AsyncMutex::new(None),
             sender: AsyncMutex::new(None),
+            group: std::sync::Mutex::new(None),
             gen: AtomicU64::new(0),
         }
     }
@@ -244,7 +265,16 @@ impl Doh3Upstream {
     async fn dial(
         &self,
     ) -> Result<h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>, UpError> {
-        let conn = dial_quic(&self.endpoint, &self.cfg, &[b"h3"], self.keepalive_interval).await?;
+        let (conn, group) = dial_quic(&self.endpoint, &self.cfg, &[b"h3"], self.keepalive_interval).await?;
+        if let Some(g) = &group {
+            crate::log!(
+                "mydns: upstream {:?} {}:{} negotiated {g}",
+                self.cfg.protocol,
+                self.cfg.host,
+                self.cfg.port
+            );
+        }
+        *self.group.lock().unwrap() = group;
         let (h3_conn, sender) = timeout(
             DIAL_TIMEOUT,
             h3::client::new(h3_quinn::Connection::new(conn)),
@@ -395,6 +425,6 @@ impl Upstream for Doh3Upstream {
     }
 
     fn negotiated_group(&self) -> Option<String> {
-        None // ponytail: quinn hides the kx group in normal builds (see header)
+        self.group.try_lock().ok().and_then(|g| g.clone())
     }
 }

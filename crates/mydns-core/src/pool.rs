@@ -391,7 +391,7 @@ impl Pool {
         Some(line)
     }
 
-    /// Diagnostic: negotiated kx group per entry (None for QUIC, see Task 5 note).
+    /// Diagnostic: negotiated kx group per entry (None before first handshake).
     pub fn negotiated_groups(&self) -> Vec<(String, Option<String>)> {
         self.entries
             .iter()
