@@ -24,6 +24,65 @@ use mydns_windows::dns;
 use mydns_windows::plan::{plan_start, plan_stop, Step};
 use mydns_windows::tui::{push_log, Cmd, LogRing, SharedUi};
 
+use std::os::windows::ffi::OsStrExt;
+
+fn is_elevated() -> bool {
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn IsUserAnAdmin() -> i32;
+    }
+    unsafe { IsUserAnAdmin() != 0 }
+}
+
+fn elevate_if_needed() {
+    if is_elevated() {
+        return;
+    }
+    // Relaunch elevated via UAC ("runas"). Build a quoted command line
+    // from argv[1..]; the elevated copy re-enters main() with the same
+    // args and passes is_elevated(), so no loop guard is needed.
+    let mut cmdline: Vec<u16> = Vec::new();
+    for arg in std::env::args_os().skip(1) {
+        cmdline.push(0x22); // "
+        cmdline.extend(arg.as_os_str().encode_wide());
+        cmdline.push(0x22); // "
+        cmdline.push(0x20); // space
+    }
+    cmdline.push(0);
+    let exe: Vec<u16> = match std::env::current_exe() {
+        Ok(p) => p.as_os_str().encode_wide().chain(std::iter::once(0)).collect(),
+        Err(_) => Vec::new(),
+    };
+    let verb: Vec<u16> = "runas".encode_utf16().chain(std::iter::once(0)).collect();
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut std::ffi::c_void,
+            op: *const u16,
+            file: *const u16,
+            params: *const u16,
+            dir: *const u16,
+            show: i32,
+        ) -> isize;
+    }
+    let r = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            exe.as_ptr(),
+            cmdline.as_ptr(),
+            std::ptr::null(),
+            1, // SW_SHOWNORMAL
+        )
+    };
+    if r > 32 {
+        std::process::exit(0); // elevated copy takes over
+    }
+    eprintln!("mydns: administrator rights are required, and elevation was cancelled/failed.");
+    eprintln!("mydns: run PowerShell/cmd as Administrator, then: mydns <config.toml>");
+    std::process::exit(1);
+}
+
 fn main() -> ExitCode {
     let config_path = match std::env::args().nth(1) {
         Some(p) => p,
@@ -33,13 +92,15 @@ fn main() -> ExitCode {
         }
     };
 
+    elevate_if_needed();
+
     // Core log sink -> TUI ring buffer. Registered before anything
     // else logs (incl. MYDNS_EXTRA_ROOT at first start) so no line is
     // lost; stderr keeps receiving the same lines (core v1 behavior).
     let ring = mydns_windows::tui::new_log_ring();
     {
         let ring2 = ring.clone();
-        mydns_core::set_log_sink(move |line| push_log(&ring2, line));
+        mydns_core::set_log_sink(move |line| push_log(&ring2, stamped(line)));
     }
     push_log(
         &ring,
@@ -60,7 +121,23 @@ fn main() -> ExitCode {
         }
     };
 
+    // Effective DNS list for the panel: mydns-dns.txt if it exists
+    // and is non-empty, else the TOML [[upstreams]] (serialized).
+    // First Add/Remove seeds the WHOLE effective list into the file
+    // (spec #2) so TOML entries are never silently lost.
+    let initial_rows = effective_rows(&config_path);
+    match &initial_rows {
+        Ok(rows) => {
+            push_log(&ring, format!("mydns: {} upstream(s) loaded", rows.len()));
+        }
+        Err(e) => push_log(&ring, format!("mydns: dns list: {e}")),
+    }
+
     let ui: SharedUi = Arc::new(Mutex::new(Default::default()));
+    {
+        let mut u = ui.lock().unwrap();
+        u.rows = initial_rows.unwrap_or_default();
+    }
     let (tx, rx) = mpsc::channel::<Cmd>();
     let core_thread = spawn_core_thread(config_path, rx, ui.clone(), ring.clone());
 
@@ -99,11 +176,13 @@ fn spawn_core_thread(
         let mut core: Option<CoreHandle> = None;
         let mut session: Option<(u32, Vec<String>)> = None; // (iface, old DNS)
         let mut iface_cache: Option<u32> = None;
+        let dns_path = mydns_core::config::dns_list_path(Path::new(&config_path));
 
         loop {
             match rx.recv_timeout(Duration::from_millis(250)) {
                 Ok(Cmd::Start) => {
                     if core.is_none() {
+                        ui.lock().unwrap().starting = true;
                         match start_sequence(&rt, &config_path, &ring, &mut iface_cache) {
                             Ok((handle, iface, old_servers)) => {
                                 push_log(
@@ -116,6 +195,8 @@ fn spawn_core_thread(
                                 {
                                     let mut u = ui.lock().unwrap();
                                     u.running = true;
+                                    u.starting = false;
+                                    u.pending_restart = false;
                                     u.iface = Some(iface);
                                     u.stats = handle.pool_stats();
                                     u.final_restore_error = None;
@@ -123,8 +204,42 @@ fn spawn_core_thread(
                                 session = Some((iface, old_servers));
                                 core = Some(handle);
                             }
-                            Err(e) => push_log(&ring, format!("mydns: start failed: {e}")),
+                            Err(e) => {
+                                ui.lock().unwrap().starting = false;
+                                push_log(&ring, format!("mydns: start failed: {e}"));
+                            }
                         }
+                    }
+                }
+                Ok(Cmd::Add(cfg)) => {
+                    let mut u = ui.lock().unwrap();
+                    if u.rows.iter().any(|r| mydns_core::upstream::same_upstream(r, &cfg)) {
+                        drop(u);
+                        push_log(&ring, "mydns: add: sudah ada (duplicate)".into());
+                    } else {
+                        u.rows.push(cfg);
+                        let rows: Vec<_> = u.rows.iter().map(mydns_core::upstream::clone_upstream).collect();
+                        if core.is_some() {
+                            u.pending_restart = true;
+                        }
+                        drop(u);
+                        persist_dns_list(&dns_path, &rows, &ring);
+                    }
+                }
+                Ok(Cmd::Remove(idx)) => {
+                    let mut u = ui.lock().unwrap();
+                    if idx < u.rows.len() {
+                        let removed = u.rows.remove(idx);
+                        let rows: Vec<_> = u.rows.iter().map(mydns_core::upstream::clone_upstream).collect();
+                        if core.is_some() {
+                            u.pending_restart = true;
+                        }
+                        drop(u);
+                        push_log(
+                            &ring,
+                            format!("mydns: removed {}", mydns_core::upstream::dns_url_for(&removed)),
+                        );
+                        persist_dns_list(&dns_path, &rows, &ring);
                     }
                 }
                 Ok(Cmd::Stop) => {
@@ -166,8 +281,22 @@ fn start_sequence(
     ring: &LogRing,
     iface_cache: &mut Option<u32>,
 ) -> Result<(CoreHandle, u32, Vec<String>), String> {
-    let cfg = mydns_core::config::load(Path::new(config_path))
+    let mut cfg = mydns_core::config::load(Path::new(config_path))
         .map_err(|e| format!("config: {e}"))?;
+    // mydns-dns.txt, if present and non-empty, replaces the TOML
+    // upstream list entirely (spec §2). Missing/empty = TOML as-is.
+    // A bad line fails the Start loud (line number) — no silent TOML
+    // fallback. `cfg` is re-wrapped in Option for the Take idiom below.
+    let list_path = mydns_core::config::dns_list_path(Path::new(config_path));
+    let file_rows = mydns_core::config::load_dns_list(&list_path)
+        .map_err(|e| format!("dns list: {e}"))?;
+    if !file_rows.is_empty() {
+        push_log(
+            ring,
+            format!("mydns: {} upstream(s) from mydns-dns.txt", file_rows.len()),
+        );
+        cfg.upstreams = file_rows;
+    }
     let mut cfg = Some(cfg);
 
     let ifindex = match iface_cache {
@@ -263,4 +392,42 @@ fn stop_sequence(
     if let Some(e) = &restore_error {
         push_log(ring, format!("mydns: DNS RESTORE FAILED: {e}"));
     }
+}
+
+/// Effective rows shown in the panel: `mydns-dns.txt` when it
+/// exists and parses non-empty, else TOML `[[upstreams]]`.
+fn effective_rows(config_path: &str) -> Result<Vec<mydns_core::upstream::UpstreamCfg>, String> {
+    let list_path = mydns_core::config::dns_list_path(Path::new(config_path));
+    let file_rows =
+        mydns_core::config::load_dns_list(&list_path).map_err(|e| format!("dns list: {e}"))?;
+    if !file_rows.is_empty() {
+        return Ok(file_rows);
+    }
+    let cfg = mydns_core::config::load(Path::new(config_path))
+        .map_err(|e| format!("config: {e}"))?;
+    Ok(cfg.upstreams)
+}
+
+fn persist_dns_list(
+    path: &std::path::Path,
+    rows: &[mydns_core::upstream::UpstreamCfg],
+    ring: &LogRing,
+) {
+    match mydns_core::config::write_dns_list(path, rows) {
+        Ok(()) => push_log(ring, format!("mydns: saved {} upstream(s) to mydns-dns.txt", rows.len())),
+        Err(e) => push_log(ring, format!("mydns: FAILED to save mydns-dns.txt: {e}")),
+    }
+}
+
+/// `HH:MM:SS ` prefix for NEW sink lines only (ring lines from
+/// `push_log` elsewhere stay unstamped — spec §3, timestamps only
+/// on new incoming lines). ponytail: local-time via the Windows
+/// clock is overkill here; the sink stamps with UTC clock time.
+/// Upgrade path: chrono Local if users need local time.
+fn stamped(line: String) -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() % 86_400)
+        .unwrap_or(0);
+    format!("{:02}:{:02}:{:02} {line}", secs / 3600, (secs % 3600) / 60, secs % 60)
 }
