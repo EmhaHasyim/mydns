@@ -11,7 +11,7 @@
 
     <application
         android:label="MyDns"
-        android:theme="@android:style/Theme.Material.Light.NoActionBar">
+        android:theme="@style/Theme.MyDns">
 
         <activity
             android:name=".MainActivity"

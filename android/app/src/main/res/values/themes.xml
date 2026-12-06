@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Dark only, no light variant: activity always uses this theme. -->
+<resources>
+    <style name="Theme.MyDns" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/mydns_bg</item>
+        <item name="android:colorAccent">@color/mydns_accent</item>
+        <item name="android:textColorPrimary">@color/mydns_text</item>
+        <item name="android:textColorSecondary">@color/mydns_muted</item>
+        <item name="android:fontFamily">@font/inter_regular</item>
+    </style>
+
+    <style name="TextAppearance.MyDns.Title" parent="@android:style/TextAppearance.DeviceDefault.Large">
+        <item name="android:fontFamily">@font/inter_semibold</item>
+        <item name="android:textSize">28sp</item>
+        <item name="android:textColor">@color/mydns_text</item>
+    </style>
+
+    <style name="TextAppearance.MyDns.Status" parent="@android:style/TextAppearance.DeviceDefault.Medium">
+        <item name="android:fontFamily">@font/inter_medium</item>
+        <item name="android:textSize">16sp</item>
+        <item name="android:textColor">@color/mydns_text</item>
+    </style>
+
+    <style name="TextAppearance.MyDns.Body" parent="@android:style/TextAppearance.DeviceDefault.Small">
+        <item name="android:fontFamily">@font/inter_regular</item>
+        <item name="android:textSize">14sp</item>
+        <item name="android:textColor">@color/mydns_text</item>
+    </style>
+
+    <style name="TextAppearance.MyDns.Muted" parent="@android:style/TextAppearance.DeviceDefault.Small">
+        <item name="android:fontFamily">@font/inter_regular</item>
+        <item name="android:textSize">14sp</item>
+        <item name="android:textColor">@color/mydns_muted</item>
+    </style>
+
+    <style name="TextAppearance.MyDns.Mono" parent="@android:style/TextAppearance.DeviceDefault.Medium">
+        <item name="android:fontFamily">@font/jetbrains_mono_regular</item>
+        <item name="android:textSize">15sp</item>
+        <item name="android:textColor">@color/mydns_text</item>
+    </style>
+
+    <style name="TextAppearance.MyDns.ButtonPrimary" parent="@android:style/TextAppearance.DeviceDefault.Small">
+        <item name="android:fontFamily">@font/inter_semibold</item>
+        <item name="android:textSize">15sp</item>
+        <item name="android:textAllCaps">false</item>
+        <item name="android:textColor">@color/mydns_bg</item>
+    </style>
+</resources>

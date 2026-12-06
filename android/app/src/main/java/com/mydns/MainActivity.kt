@@ -1,10 +1,12 @@
 package com.mydns
 
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
 import android.net.VpnService
 import android.os.Bundle
 import android.view.Gravity
+import android.view.View
 import android.widget.*
 
 /**
@@ -17,8 +19,10 @@ import android.widget.*
  * When `mydns-dns.txt` exists and is non-empty it overrides the TOML
  * upstream list in the core; edits here are saved to that file.
  *
- * ponytail: framework widgets, no Compose/AndroidX — smallest APK that
- * proves the consent + service + edit loop on a real device.
+ * Visual identity (shared with the Windows TUI, tokens in
+ * `res/values/colors.xml`): dark only — background #0B0F0E, panel
+ * #121815, text #E8F0EC, muted #8AA39A, accent teal #32D6A5.
+ * Inter for UI text, JetBrains Mono for hosts/URLs.
  */
 class MainActivity : Activity() {
 
@@ -27,52 +31,98 @@ class MainActivity : Activity() {
     private lateinit var upstreamEdit: EditText
     private var serviceRunning: Boolean = false
 
+    private fun color(resId: Int): Int =
+        resources.getColor(resId, theme)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        val accent = color(R.color.mydns_accent)
+        val errorColor = color(R.color.mydns_error)
+        val muted = color(R.color.mydns_muted)
+        val bg = color(R.color.mydns_bg)
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(48, 64, 48, 48)
+            setBackgroundColor(bg)
+            setPadding(dp(24), dp(40), dp(24), dp(24))
         }
 
         val title = TextView(this).apply {
             text = "MyDns"
-            textSize = 28f
+            setTextAppearance(R.style.TextAppearance_MyDns_Title)
             gravity = Gravity.CENTER
         }
         statusView = TextView(this).apply {
-            textSize = 16f
+            setTextAppearance(R.style.TextAppearance_MyDns_Status)
             gravity = Gravity.CENTER
-            setPadding(0, 24, 0, 24)
+            setPadding(0, dp(8), 0, dp(20))
         }
         toggleButton = Button(this).apply {
+            setTextAppearance(R.style.TextAppearance_MyDns_ButtonPrimary)
+            background = resources.getDrawable(R.drawable.bg_primary_button, theme)
+            setTextColor(color(R.color.mydns_bg))
+            isAllCaps = false
+            minHeight = dp(52)
             setOnClickListener { onToggle() }
+        }
+
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = resources.getDrawable(R.drawable.bg_panel, theme)
+            setPadding(dp(16), dp(16), dp(16), dp(16))
         }
         val label = TextView(this).apply {
             text = "Upstreams — satu per baris (quic://…, doh.…:443, tls://…?sni=…)"
-            setPadding(0, 48, 0, 8)
+            setTextAppearance(R.style.TextAppearance_MyDns_Muted)
+            setPadding(0, 0, 0, dp(8))
         }
         upstreamEdit = EditText(this).apply {
             hint = "doh.tiar.app"
+            setTextAppearance(R.style.TextAppearance_MyDns_Mono)
+            setTextColor(color(R.color.mydns_text))
+            setHintTextColor(muted)
             gravity = Gravity.TOP
             minLines = 4
+            background = resources.getDrawable(R.drawable.bg_input, theme)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
         }
         val saveButton = Button(this).apply {
             text = "Simpan daftar"
+            setTextAppearance(R.style.TextAppearance_MyDns_ButtonPrimary)
+            setTextColor(accent)
+            background = resources.getDrawable(R.drawable.bg_secondary_button, theme)
+            isAllCaps = false
+            minHeight = dp(48)
             setOnClickListener { saveUpstreams() }
         }
+        (saveButton.layoutParams as? LinearLayout.LayoutParams)?.let {}
+        val saveParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+        ).apply { topMargin = dp(12) }
+        saveButton.layoutParams = saveParams
+
+        panel.addView(label)
+        panel.addView(upstreamEdit)
+        panel.addView(saveButton)
+
         val note = TextView(this).apply {
             text = "Perubahan saat berjalan berlaku pada Start berikutnya."
-            setPadding(0, 16, 0, 0)
+            setTextAppearance(R.style.TextAppearance_MyDns_Muted)
+            setPadding(0, dp(16), 0, 0)
         }
 
         root.addView(title)
         root.addView(statusView)
         root.addView(toggleButton)
-        root.addView(label)
-        root.addView(upstreamEdit)
-        root.addView(saveButton)
+        val panelParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+        ).apply { topMargin = dp(24) }
+        panel.layoutParams = panelParams
+        root.addView(panel)
         root.addView(note)
         setContentView(root)
 
@@ -80,6 +130,8 @@ class MainActivity : Activity() {
         loadUpstreamsIntoEditor()
         refreshState()
     }
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
     override fun onResume() {
         super.onResume()
@@ -122,6 +174,9 @@ class MainActivity : Activity() {
         serviceRunning = isServiceRunning()
         statusView.text = if (serviceRunning) "● RUNNING" else "■ STOPPED"
         toggleButton.text = if (serviceRunning) "Berhenti" else "Mulai"
+        val accent = color(R.color.mydns_accent)
+        val errorColor = color(R.color.mydns_error)
+        statusView.setTextColor(if (serviceRunning) accent else errorColor)
     }
 
     /** Best-effort only: deprecated on new APIs, correct enough for a scaffold status dot. */
