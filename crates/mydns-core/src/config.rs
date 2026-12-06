@@ -7,7 +7,7 @@
 //! Upgrade path: crate `toml` bila config pengguna nyata butuh fitur penuh.
 
 use std::net::{IpAddr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 // Proto tinggal di upstream.rs (Task 3); re-export agar pemanggil config
@@ -260,4 +260,67 @@ fn unquote(v: &str) -> Option<String> {
 
 fn parse_u64(v: &str) -> Option<u64> {
     v.trim().parse().ok()
+}
+
+// ---------------------------------------------------------------------------
+// mydns-dns.txt: the free-form DNS list next to config.toml (spec
+// 2026-12-06). One canonical URL per line; `#` comments and blank
+// lines are ignored on read and never written back. config.toml is
+// never touched by this code. A missing file = empty list (caller
+// falls back to [[upstreams]] in TOML); a bad line = fail loud
+// with its line number, like the TOML loader above.
+// ---------------------------------------------------------------------------
+
+/// `mydns-dns.txt` sibling of the given config path. A bare filename
+/// stays in the current directory.
+pub fn dns_list_path(config_path: &Path) -> PathBuf {
+    match config_path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.join("mydns-dns.txt"),
+        _ => PathBuf::from("mydns-dns.txt"),
+    }
+}
+
+pub fn load_dns_list(path: &Path) -> Result<Vec<crate::upstream::UpstreamCfg>, CfgError> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(CfgError::Io(e.to_string())),
+    };
+    let mut out = Vec::new();
+    for (i, raw) in text.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        // Trailing comment: `url # note` — the URL itself never
+        // contains a space or `#` (fragments are rejected by the
+        // parser), so cutting at the first `#` is safe.
+        let entry = line.split('#').next().unwrap_or(line).trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let outcome = crate::upstream::parse_dns_url(entry)
+            .map_err(|m| CfgError::Parse(i + 1, m))?;
+        out.push(outcome.cfg);
+    }
+    Ok(out)
+}
+
+/// Write canonical URLs atomically: `<path>.tmp` then rename, so a
+/// crash mid-write never leaves a half file.
+pub fn write_dns_list(
+    path: &Path,
+    cfgs: &[crate::upstream::UpstreamCfg],
+) -> Result<(), CfgError> {
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let tmp = PathBuf::from(tmp_os);
+    let mut text = String::new();
+    for c in cfgs {
+        text.push_str(&crate::upstream::dns_url_for(c));
+        text.push('\n');
+    }
+    std::fs::write(&tmp, text).map_err(|e| CfgError::Io(e.to_string()))?;
+    std::fs::rename(&tmp, path).map_err(|e| CfgError::Io(e.to_string()))?;
+    Ok(())
 }
