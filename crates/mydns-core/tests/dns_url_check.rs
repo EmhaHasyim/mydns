@@ -19,27 +19,63 @@ fn ok(input: &str) -> (Proto, String, u16, String, String) {
 fn spec_examples() {
     assert_eq!(
         ok("quic://doh.tiar.app"),
-        (Proto::Doq, "doh.tiar.app".into(), 784, "/dns-query".into(), "doh.tiar.app".into())
+        (
+            Proto::Doq,
+            "doh.tiar.app".into(),
+            784,
+            "/dns-query".into(),
+            "doh.tiar.app".into()
+        )
     );
     assert_eq!(
         ok("doh.tiar.app"),
-        (Proto::Doh, "doh.tiar.app".into(), 443, "/dns-query".into(), "doh.tiar.app".into())
+        (
+            Proto::Doh,
+            "doh.tiar.app".into(),
+            443,
+            "/dns-query".into(),
+            "doh.tiar.app".into()
+        )
     );
     assert_eq!(
         ok("dot.tiar.app"),
-        (Proto::Dot, "dot.tiar.app".into(), 853, "/dns-query".into(), "dot.tiar.app".into())
+        (
+            Proto::Dot,
+            "dot.tiar.app".into(),
+            853,
+            "/dns-query".into(),
+            "dot.tiar.app".into()
+        )
     );
     assert_eq!(
         ok("https://doh.tiar.app/dns-query"),
-        (Proto::Doh, "doh.tiar.app".into(), 443, "/dns-query".into(), "doh.tiar.app".into())
+        (
+            Proto::Doh,
+            "doh.tiar.app".into(),
+            443,
+            "/dns-query".into(),
+            "doh.tiar.app".into()
+        )
     );
     assert_eq!(
         ok("doh.tiar.app:8443/custom"),
-        (Proto::Doh, "doh.tiar.app".into(), 8443, "/custom".into(), "doh.tiar.app".into())
+        (
+            Proto::Doh,
+            "doh.tiar.app".into(),
+            8443,
+            "/custom".into(),
+            "doh.tiar.app".into()
+        )
     );
     assert_eq!(
         ok("tls://8.8.8.8?sni=dns.google"),
-        (Proto::Dot, "8.8.8.8".into(), 853, "/dns-query".into(), "dns.google".into())
+        (
+            Proto::Dot,
+            "8.8.8.8".into(),
+            853,
+            "/dns-query".into(),
+            "dns.google".into()
+        )
     );
 }
 
@@ -112,7 +148,9 @@ fn canonical_roundtrip() {
 #[test]
 fn same_upstream_identity() {
     let a = parse_dns_url("doh.tiar.app").unwrap().cfg;
-    let b = parse_dns_url("https://doh.tiar.app:443/dns-query").unwrap().cfg;
+    let b = parse_dns_url("https://doh.tiar.app:443/dns-query")
+        .unwrap()
+        .cfg;
     assert!(same_upstream(&a, &b));
     let c = parse_dns_url("doh.tiar.app:8443/custom").unwrap().cfg;
     assert!(!same_upstream(&a, &c));

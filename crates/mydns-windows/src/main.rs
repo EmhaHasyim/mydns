@@ -50,7 +50,11 @@ fn elevate_if_needed() {
     }
     cmdline.push(0);
     let exe: Vec<u16> = match std::env::current_exe() {
-        Ok(p) => p.as_os_str().encode_wide().chain(std::iter::once(0)).collect(),
+        Ok(p) => p
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect(),
         Err(_) => Vec::new(),
     };
     let verb: Vec<u16> = "runas".encode_utf16().chain(std::iter::once(0)).collect();
@@ -108,7 +112,8 @@ fn main() -> ExitCode {
     );
     push_log(
         &ring,
-        "mydns: press S to start; stopping without Q can leave DNS at 127.0.0.1 (see header)".into(),
+        "mydns: press S to start; stopping without Q can leave DNS at 127.0.0.1 (see header)"
+            .into(),
     );
 
     // Pre-load only for the header bind address; every Start reloads
@@ -213,12 +218,19 @@ fn spawn_core_thread(
                 }
                 Ok(Cmd::Add(cfg)) => {
                     let mut u = ui.lock().unwrap();
-                    if u.rows.iter().any(|r| mydns_core::upstream::same_upstream(r, &cfg)) {
+                    if u.rows
+                        .iter()
+                        .any(|r| mydns_core::upstream::same_upstream(r, &cfg))
+                    {
                         drop(u);
                         push_log(&ring, "mydns: add: sudah ada (duplicate)".into());
                     } else {
                         u.rows.push(cfg);
-                        let rows: Vec<_> = u.rows.iter().map(mydns_core::upstream::clone_upstream).collect();
+                        let rows: Vec<_> = u
+                            .rows
+                            .iter()
+                            .map(mydns_core::upstream::clone_upstream)
+                            .collect();
                         if core.is_some() {
                             u.pending_restart = true;
                         }
@@ -230,14 +242,21 @@ fn spawn_core_thread(
                     let mut u = ui.lock().unwrap();
                     if idx < u.rows.len() {
                         let removed = u.rows.remove(idx);
-                        let rows: Vec<_> = u.rows.iter().map(mydns_core::upstream::clone_upstream).collect();
+                        let rows: Vec<_> = u
+                            .rows
+                            .iter()
+                            .map(mydns_core::upstream::clone_upstream)
+                            .collect();
                         if core.is_some() {
                             u.pending_restart = true;
                         }
                         drop(u);
                         push_log(
                             &ring,
-                            format!("mydns: removed {}", mydns_core::upstream::dns_url_for(&removed)),
+                            format!(
+                                "mydns: removed {}",
+                                mydns_core::upstream::dns_url_for(&removed)
+                            ),
                         );
                         persist_dns_list(&dns_path, &rows, &ring);
                     }
@@ -281,15 +300,15 @@ fn start_sequence(
     ring: &LogRing,
     iface_cache: &mut Option<u32>,
 ) -> Result<(CoreHandle, u32, Vec<String>), String> {
-    let mut cfg = mydns_core::config::load(Path::new(config_path))
-        .map_err(|e| format!("config: {e}"))?;
+    let mut cfg =
+        mydns_core::config::load(Path::new(config_path)).map_err(|e| format!("config: {e}"))?;
     // mydns-dns.txt, if present and non-empty, replaces the TOML
     // upstream list entirely (spec §2). Missing/empty = TOML as-is.
     // A bad line fails the Start loud (line number) — no silent TOML
     // fallback. `cfg` is re-wrapped in Option for the Take idiom below.
     let list_path = mydns_core::config::dns_list_path(Path::new(config_path));
-    let file_rows = mydns_core::config::load_dns_list(&list_path)
-        .map_err(|e| format!("dns list: {e}"))?;
+    let file_rows =
+        mydns_core::config::load_dns_list(&list_path).map_err(|e| format!("dns list: {e}"))?;
     if !file_rows.is_empty() {
         push_log(
             ring,
@@ -302,8 +321,9 @@ fn start_sequence(
     let ifindex = match iface_cache {
         Some(i) => *i,
         None => {
-            let i = dns::default_route_ifindex()
-                .map_err(|e| format!("detect default-route interface (run as administrator): {e}"))?;
+            let i = dns::default_route_ifindex().map_err(|e| {
+                format!("detect default-route interface (run as administrator): {e}")
+            })?;
             push_log(ring, format!("mydns: interface index {i}"));
             *iface_cache = Some(i);
             i
@@ -318,9 +338,15 @@ fn start_sequence(
                 old_servers = dns::current_dns_servers(iface_index)?;
                 push_log(ring, format!("mydns: current DNS: {old_servers:?}"));
             }
-            Step::SetDns { iface_index, server } => {
+            Step::SetDns {
+                iface_index,
+                server,
+            } => {
                 dns::set_dns(iface_index, &server)?;
-                push_log(ring, format!("mydns: DNS -> {server} on interface {iface_index}"));
+                push_log(
+                    ring,
+                    format!("mydns: DNS -> {server} on interface {iface_index}"),
+                );
             }
             Step::StartCore => {
                 let c = cfg.take().expect("StartCore appears once in plan_start");
@@ -366,7 +392,10 @@ fn stop_sequence(
                         rt.block_on(h.shutdown());
                     }
                 }
-                Step::RestoreDns { iface_index, servers } => match dns::restore_dns(iface_index, &servers) {
+                Step::RestoreDns {
+                    iface_index,
+                    servers,
+                } => match dns::restore_dns(iface_index, &servers) {
                     Ok(()) => push_log(ring, format!("mydns: DNS restored: {servers:?}")),
                     Err(e) => restore_error = Some(e),
                 },
@@ -403,8 +432,8 @@ fn effective_rows(config_path: &str) -> Result<Vec<mydns_core::upstream::Upstrea
     if !file_rows.is_empty() {
         return Ok(file_rows);
     }
-    let cfg = mydns_core::config::load(Path::new(config_path))
-        .map_err(|e| format!("config: {e}"))?;
+    let cfg =
+        mydns_core::config::load(Path::new(config_path)).map_err(|e| format!("config: {e}"))?;
     Ok(cfg.upstreams)
 }
 
@@ -414,7 +443,10 @@ fn persist_dns_list(
     ring: &LogRing,
 ) {
     match mydns_core::config::write_dns_list(path, rows) {
-        Ok(()) => push_log(ring, format!("mydns: saved {} upstream(s) to mydns-dns.txt", rows.len())),
+        Ok(()) => push_log(
+            ring,
+            format!("mydns: saved {} upstream(s) to mydns-dns.txt", rows.len()),
+        ),
         Err(e) => push_log(ring, format!("mydns: FAILED to save mydns-dns.txt: {e}")),
     }
 }
@@ -429,5 +461,10 @@ fn stamped(line: String) -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() % 86_400)
         .unwrap_or(0);
-    format!("{:02}:{:02}:{:02} {line}", secs / 3600, (secs % 3600) / 60, secs % 60)
+    format!(
+        "{:02}:{:02}:{:02} {line}",
+        secs / 3600,
+        (secs % 3600) / 60,
+        secs % 60
+    )
 }

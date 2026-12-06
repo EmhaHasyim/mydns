@@ -274,16 +274,22 @@ pub fn parse_dns_url(input: &str) -> Result<ParseOutcome, String> {
                 }
                 sni_query = Some(v.to_string());
             } else {
-                return Err(format!("unknown query parameter {k:?} (only sni is supported)"));
+                return Err(format!(
+                    "unknown query parameter {k:?} (only sni is supported)"
+                ));
             }
         }
     }
 
     let mut warnings: Vec<String> = Vec::new();
     // (protocol, host, explicit port, url path)
-    let (protocol, host_raw, explicit_port, url_path): (Proto, String, Option<u16>, Option<String>) =
-        if let Some((scheme, rest)) = addr_part.split_once("://") {
-            let p = match scheme.to_ascii_lowercase().as_str() {
+    let (protocol, host_raw, explicit_port, url_path): (
+        Proto,
+        String,
+        Option<u16>,
+        Option<String>,
+    ) = if let Some((scheme, rest)) = addr_part.split_once("://") {
+        let p = match scheme.to_ascii_lowercase().as_str() {
                 "https" | "doh" => Proto::Doh,
                 "tls" | "dot" => Proto::Dot,
                 "quic" | "doq" => Proto::Doq,
@@ -294,51 +300,51 @@ pub fn parse_dns_url(input: &str) -> Result<ParseOutcome, String> {
                     ))
                 }
             };
-            let (hp, path) = split_path(rest);
+        let (hp, path) = split_path(rest);
+        let (h, port) = split_host_port(&hp)?;
+        (p, h, port, path)
+    } else {
+        // Without a scheme, an unbracketed IPv6 literal is
+        // ambiguous with host:port — require the bracketed or
+        // scheme form.
+        let (hp, path) = split_path(addr_part);
+        if hp.starts_with('[') {
             let (h, port) = split_host_port(&hp)?;
-            (p, h, port, path)
-        } else {
-            // Without a scheme, an unbracketed IPv6 literal is
-            // ambiguous with host:port — require the bracketed or
-            // scheme form.
-            let (hp, path) = split_path(addr_part);
-            if hp.starts_with('[') {
-                let (h, port) = split_host_port(&hp)?;
-                // [::1] alone still needs a hint: port decides below
-                // if present; without port it is as ambiguous as a
-                // bare hostname, so fall through to the label rules
-                // with p = None.
-                match port {
-                    Some(port) => (port_or_path(port, &h, path.is_some())?, h, Some(port), path),
-                    None => {
-                        return Err(ip_hint(&h));
-                    }
-                }
-            } else if hp.matches(':').count() > 1 {
-                return Err(format!(
-                    "IPv6 address {hp:?} needs a scheme, e.g. doh://[{hp}]?sni=<name>"
-                ));
-            } else {
-                let (h, port) = split_host_port(&hp)?;
-                if let Some(port) = port {
-                    (port_or_path(port, &h, path.is_some())?, h, Some(port), path)
-                } else {
-                    let label = h.split('.').next().unwrap_or("").to_ascii_lowercase();
-                    let p = match label.as_str() {
-                        "doh" => Some(Proto::Doh),
-                        "dot" => Some(Proto::Dot),
-                        "doq" | "quic" => Some(Proto::Doq),
-                        "h3" | "doh3" => Some(Proto::Doh3),
-                        _ => None,
-                    };
-                    match p {
-                        Some(p) => (p, h, None, path),
-                        None if path.is_some() => (Proto::Doh, h, None, path),
-                        None => return Err(ambiguous_hint(&h)),
-                    }
+            // [::1] alone still needs a hint: port decides below
+            // if present; without port it is as ambiguous as a
+            // bare hostname, so fall through to the label rules
+            // with p = None.
+            match port {
+                Some(port) => (port_or_path(port, &h, path.is_some())?, h, Some(port), path),
+                None => {
+                    return Err(ip_hint(&h));
                 }
             }
-        };
+        } else if hp.matches(':').count() > 1 {
+            return Err(format!(
+                "IPv6 address {hp:?} needs a scheme, e.g. doh://[{hp}]?sni=<name>"
+            ));
+        } else {
+            let (h, port) = split_host_port(&hp)?;
+            if let Some(port) = port {
+                (port_or_path(port, &h, path.is_some())?, h, Some(port), path)
+            } else {
+                let label = h.split('.').next().unwrap_or("").to_ascii_lowercase();
+                let p = match label.as_str() {
+                    "doh" => Some(Proto::Doh),
+                    "dot" => Some(Proto::Dot),
+                    "doq" | "quic" => Some(Proto::Doq),
+                    "h3" | "doh3" => Some(Proto::Doh3),
+                    _ => None,
+                };
+                match p {
+                    Some(p) => (p, h, None, path),
+                    None if path.is_some() => (Proto::Doh, h, None, path),
+                    None => return Err(ambiguous_hint(&h)),
+                }
+            }
+        }
+    };
 
     let host = normalize_host(&host_raw)?;
     let port = explicit_port.unwrap_or_else(|| proto_default_port(protocol));
@@ -460,7 +466,9 @@ fn normalize_host(h: &str) -> Result<String, String> {
     if h.is_empty() {
         return Err("host is empty".into());
     }
-    if h.starts_with('.') || h.ends_with('.') && h.len() > 1 && !h.ends_with("..") && h.parse::<IpAddr>().is_err() {
+    if h.starts_with('.')
+        || h.ends_with('.') && h.len() > 1 && !h.ends_with("..") && h.parse::<IpAddr>().is_err()
+    {
         // A single trailing dot is a legal FQDN root marker; only a
         // leading dot is definitely wrong here.
         if h.starts_with('.') {

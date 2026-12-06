@@ -22,3 +22,9 @@ Minor (deferred): none.
 - Core addition: clone_upstream() snapshot helper in upstream/mod.rs (parse of canonical URL) since UpstreamCfg has no Clone.
 - NOTE Ruling: main.rs commit c40a9b3 sweeps in the pre-existing uncommitted elevate_if_needed/is_elevated UAC diff (predates session, noted since ledger creation). Kept as-is; commit message discloses it.
 - Trading: Task 4 and 5 committed separately but tested together: cargo test --workspace = 20 suites ok, 0 failures.
+
+## Task 6 — DONE
+- README: Quick start keys + free-form examples; Config section documents mydns-dns.txt.
+- cargo fmt reformatted 12 out-of-scope files → reverted via git checkout (only redesign files + README kept formatted).
+- Final verify at c40a9b3+fmt+README: cargo test --workspace = 20 suites ok 0 failed; clippy --workspace -D warnings clean.
+- NOT verified: live TUI eyeball (needs interactive console + admin); Android UI (phase 2, parser locked for reuse).

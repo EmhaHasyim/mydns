@@ -299,8 +299,8 @@ pub fn load_dns_list(path: &Path) -> Result<Vec<crate::upstream::UpstreamCfg>, C
         if entry.is_empty() {
             continue;
         }
-        let outcome = crate::upstream::parse_dns_url(entry)
-            .map_err(|m| CfgError::Parse(i + 1, m))?;
+        let outcome =
+            crate::upstream::parse_dns_url(entry).map_err(|m| CfgError::Parse(i + 1, m))?;
         out.push(outcome.cfg);
     }
     Ok(out)
@@ -308,10 +308,7 @@ pub fn load_dns_list(path: &Path) -> Result<Vec<crate::upstream::UpstreamCfg>, C
 
 /// Write canonical URLs atomically: `<path>.tmp` then rename, so a
 /// crash mid-write never leaves a half file.
-pub fn write_dns_list(
-    path: &Path,
-    cfgs: &[crate::upstream::UpstreamCfg],
-) -> Result<(), CfgError> {
+pub fn write_dns_list(path: &Path, cfgs: &[crate::upstream::UpstreamCfg]) -> Result<(), CfgError> {
     let mut tmp_os = path.as_os_str().to_os_string();
     tmp_os.push(".tmp");
     let tmp = PathBuf::from(tmp_os);

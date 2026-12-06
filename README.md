@@ -51,7 +51,12 @@ Open a **new** PowerShell/cmd window afterwards so the PATH change is seen.
 3. The TUI opens stopped. Press `S` to start (it reloads the config,
    records the current DNS, points the interface at 127.0.0.1, and starts
    the core) and `S` again to stop (core shutdown, then DNS restored).
-   Press `Q` to quit. Upstream counters and the log tail update live.
+   Press `Q` to quit. Keys: `A` add a DNS upstream (type any format
+   below, live preview), `Del` remove the selected row, `↑`/`↓` select.
+   Upstream counters and the log tail update live. Examples you can
+   type or write in `mydns-dns.txt`: `quic://doh.tiar.app`,
+   `doh.tiar.app`, `dot.tiar.app`, `https://doh.tiar.app/dns-query`,
+   `tls://8.8.8.8?sni=dns.google` (IP literal needs `?sni=`).
 
    Healing note: restore failure is a hard error (exit != 0), never a
    silent success. If you kill the process without `Q`, reset manually:
@@ -65,6 +70,13 @@ Open a **new** PowerShell/cmd window afterwards so the PATH change is seen.
 See `config.example.toml`. Malformed config fails at startup with a
 line-numbered error. Extra root CA (private CA / local resolver):
 set `MYDNS_EXTRA_ROOT=<path.pem>` environment variable.
+
+Alternatively, put one free-form DNS address per line in
+`mydns-dns.txt` next to `config.toml` (formats as in Quick start;
+`#` comments and blank lines ignored). When the file exists and is
+non-empty it replaces the `[[upstreams]]` list; edits made in the TUI
+(`A`/`Del`) are saved there — `config.toml` itself is never rewritten.
+Changes while running apply at the next Start, never mid-flight.
 
 ## Develop
 

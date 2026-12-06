@@ -4,7 +4,7 @@
 //! are out of scope (TOML stays the source of truth).
 
 use std::collections::VecDeque;
-use std::io::{IsTerminal, stdout};
+use std::io::{stdout, IsTerminal};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
@@ -63,15 +63,31 @@ struct InputMode {
 }
 
 fn header_line(bind: &str, st: &UiState) -> Line<'static> {
-    let iface = st.iface.map(|i| i.to_string()).unwrap_or_else(|| "?".into());
+    let iface = st
+        .iface
+        .map(|i| i.to_string())
+        .unwrap_or_else(|| "?".into());
     let meta = Style::default().fg(Color::DarkGray);
     let bold = Style::default().add_modifier(Modifier::BOLD);
     let (word, style) = if st.starting {
-        ("◐ STARTING", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))
+        (
+            "◐ STARTING",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )
     } else if st.running {
-        ("● RUNNING", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD))
+        (
+            "● RUNNING",
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        )
     } else {
-        ("■ STOPPED", Style::default().fg(Color::Red).add_modifier(Modifier::BOLD))
+        (
+            "■ STOPPED",
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        )
     };
     let mut spans = vec![
         Span::styled(" MyDns ", bold),
@@ -81,7 +97,10 @@ fn header_line(bind: &str, st: &UiState) -> Line<'static> {
     if st.running {
         let ok: u64 = st.stats.iter().map(|s| s.successes).sum();
         let fail: u64 = st.stats.iter().map(|s| s.failures).sum();
-        spans.push(Span::styled(format!("↑ {ok}  ↓ {fail}"), Style::default().fg(Color::Cyan)));
+        spans.push(Span::styled(
+            format!("↑ {ok}  ↓ {fail}"),
+            Style::default().fg(Color::Cyan),
+        ));
     }
     Line::from(spans)
 }
@@ -95,7 +114,10 @@ fn preview_line(input: &str, rows: &[UpstreamCfg], running: bool) -> Line<'stati
     }
     match mydns_core::upstream::parse_dns_url(input) {
         Ok(out) => {
-            if rows.iter().any(|r| mydns_core::upstream::same_upstream(r, &out.cfg)) {
+            if rows
+                .iter()
+                .any(|r| mydns_core::upstream::same_upstream(r, &out.cfg))
+            {
                 return Line::from(Span::styled(
                     "✗ sudah ada (duplicate)",
                     Style::default().fg(Color::Red),
@@ -116,7 +138,10 @@ fn preview_line(input: &str, rows: &[UpstreamCfg], running: bool) -> Line<'stati
             }
             Line::from(Span::styled(text, Style::default().fg(Color::Green)))
         }
-        Err(e) => Line::from(Span::styled(format!("✗ {e}"), Style::default().fg(Color::Red))),
+        Err(e) => Line::from(Span::styled(
+            format!("✗ {e}"),
+            Style::default().fg(Color::Red),
+        )),
     }
 }
 
@@ -303,8 +328,7 @@ fn draw(
 
     f.render_widget(Paragraph::new(header_line(bind, st)), chunks[0]);
 
-    let up = Paragraph::new(up_lines)
-        .block(Block::default().title(up_title).borders(Borders::ALL));
+    let up = Paragraph::new(up_lines).block(Block::default().title(up_title).borders(Borders::ALL));
     f.render_widget(up, chunks[1]);
 
     let mut ci = 2;
@@ -369,19 +393,15 @@ impl Drop for TermGuard {
     fn drop(&mut self) {
         let mut so = stdout();
         let _ = so.execute(LeaveAlternateScreen);
-        let _ = so.queue(crossterm::cursor::Show); let _ = std::io::Write::flush(&mut so);
+        let _ = so.queue(crossterm::cursor::Show);
+        let _ = std::io::Write::flush(&mut so);
         let _ = disable_raw_mode();
     }
 }
 
 /// Enter alternate screen, run the event loop until Q/Ctrl-C (or an
 /// event-stream error, e.g. stdin is not a console), restore terminal.
-pub fn run(
-    bind: String,
-    tx: mpsc::Sender<Cmd>,
-    ui: SharedUi,
-    ring: LogRing,
-) -> Result<(), String> {
+pub fn run(bind: String, tx: mpsc::Sender<Cmd>, ui: SharedUi, ring: LogRing) -> Result<(), String> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         return Err("needs a console terminal (stdin/stdout TTY)".into());
     }
@@ -406,8 +426,8 @@ pub fn run(
         match event::poll(Duration::from_millis(250)) {
             Ok(true) => match event::read() {
                 Ok(Event::Key(k)) if k.kind == KeyEventKind::Press => {
-                    let ctrl_c = k.code == KeyCode::Char('c')
-                        && k.modifiers.contains(KeyModifiers::CONTROL);
+                    let ctrl_c =
+                        k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL);
                     if let Some(mode) = &mut input {
                         match k.code {
                             KeyCode::Esc => input = None,
@@ -422,8 +442,7 @@ pub fn run(
                                             })
                                         };
                                         if dup {
-                                            mode.error =
-                                                Some("sudah ada (duplicate)".into());
+                                            mode.error = Some("sudah ada (duplicate)".into());
                                         } else {
                                             let _ = tx.send(Cmd::Add(out.cfg));
                                             input = None;
@@ -455,11 +474,7 @@ pub fn run(
                                 (st.running, st.starting)
                             };
                             if !starting {
-                                let _ = tx.send(if running {
-                                    Cmd::Stop
-                                } else {
-                                    Cmd::Start
-                                });
+                                let _ = tx.send(if running { Cmd::Stop } else { Cmd::Start });
                             }
                         }
                         KeyCode::Char('a') | KeyCode::Char('A') => {
@@ -601,7 +616,10 @@ mod tests {
         assert!(wide.starts_with('>'), "{wide}");
         assert!(wide.contains("quad9.net"), "{wide}");
         let narrow = format_upstream_row(&rows[0], 40, false);
-        assert!(!narrow.contains("quad9.net"), "SNI harus dibuang di layar sempit: {narrow}");
+        assert!(
+            !narrow.contains("quad9.net"),
+            "SNI harus dibuang di layar sempit: {narrow}"
+        );
         assert!(narrow.contains("9.9.9.9"), "{narrow}");
         assert!(narrow.contains("DOH"), "{narrow}");
     }
