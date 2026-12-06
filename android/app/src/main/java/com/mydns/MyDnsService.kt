@@ -3,6 +3,7 @@ package com.mydns
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.VpnService
@@ -17,36 +18,29 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
 /**
- * DNS-only VPN service plus the smallest TUN forwarder that makes the
+ * DNS-only VPN service plus the minimal TUN forwarder that makes the
  * advertised DNS address reachable on Android.
  *
- * Android resolvers always send queries to the advertised DNS address
- * on port 53. A normal app cannot bind port 53, and Android's
- * VpnService.Builder rejects every loopback address ("Bad address"
- * from addAddress), so the TUN interface uses the unique-local
- * fd00::2, while the advertised DNS address is a different
- * unique-local fd00::3: a packet addressed to the interface's own
- * address is delivered locally and never enters the TUN, so the
- * DNS address must not be the interface address. The resolver sends
- * to fd00::3:53, this service forwards through the TUN to the Rust
- * core listening on ::1:15353, and writes responses back sourced
- * from fd00::3. Traffic outside that single destination is dropped,
- * never routed onward.
- *
- * Upstream sockets opened by the Rust core use the physical route and
- * never enter this TUN, so `protect()` is not needed for them.
+ * The TUN interface uses unique-local `fd00::2/128` while advertising
+ * `fd00::3/128` as the DNS server (Android rejects loopback in
+ * `VpnService.Builder`, and packets targeting the interface's own address
+ * bypass the TUN). DNS packets to `fd00::3:53` are forwarded to the Rust
+ * core on `[::1]:15353`, and responses are written back to the TUN. All
+ * other traffic stays on the physical route (`protect()` unused).
  */
 class MyDnsService : VpnService() {
 
     private var tun: ParcelFileDescriptor? = null
     private val running = AtomicBoolean(false)
     private val udpSessions = ConcurrentHashMap<UdpKey, UdpSession>()
-    private val packetExecutor = Executors.newFixedThreadPool(4)
+    private var packetExecutor: ExecutorService? = null
+    private val lifecycleExecutor = Executors.newSingleThreadExecutor()
     private var tunThread: Thread? = null
     private var tunOutput: FileOutputStream? = null
     private val outputLock = Any()
@@ -56,21 +50,35 @@ class MyDnsService : VpnService() {
         private const val CHANNEL_ID = "mydns"
         private const val NOTIFICATION_ID = 1
         const val EXTRA_CONFIG_PATH = "com.mydns.extra.CONFIG_PATH"
+        const val ACTION_STOP = "com.mydns.action.STOP"
         private const val CORE_HOST = "::1"
         private const val CORE_PORT = 15353
-        // TUN interface address. Android refuses loopback here, so a
-        // unique-local address stands in for the loopback role; it
-        // appears nowhere off-device.
         private const val TUN_HOST = "fd00::2"
-        // Advertised DNS address. Must differ from TUN_HOST: traffic
-        // to the interface's own address never enters the TUN.
         private const val DNS_HOST = "fd00::3"
         private const val DNS_PORT = 53
         private const val MAX_PACKET = 65535
 
+        @JvmStatic
+        @Volatile
+        var lastStartupFailure: String? = null
+
         init {
             System.loadLibrary("mydns_android")
         }
+
+        @JvmStatic external fun nativeState(): String
+        @JvmStatic external fun nativeLastError(): String
+        @JvmStatic external fun nativeStats(): String
+        @JvmStatic external fun nativeLogs(): String
+        @JvmStatic external fun nativeParseDns(input: String): String
+        @JvmStatic external fun nativeDnsProfiles(configPath: String): String
+        @JvmStatic external fun nativeSaveDnsSelection(
+            configPath: String,
+            rawLines: String,
+            selectedIndex: Int,
+        ): String
+        @JvmStatic external fun nativeEffectiveUpstreams(configPath: String): String
+        @JvmStatic external fun nativeSaveDnsList(configPath: String, rawLines: String): String
     }
 
     private data class UdpKey(val sourceIp: ByteArray, val sourcePort: Int) {
@@ -92,56 +100,75 @@ class MyDnsService : VpnService() {
         @Volatile var closed: Boolean = false
     }
 
-    // Rust JNI (crates/mydns-android). nativeStart returns false on any
-    // config/bind failure — stop the service honestly instead of pretending.
     private external fun nativeStart(configPath: String): Boolean
     private external fun nativeStop()
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val configPath = intent?.getStringExtra(EXTRA_CONFIG_PATH)
-            ?: filesDir.absolutePath + "/config.toml"
-
-        // startForegroundService (from MainActivity) requires this
-        // promptly on Android 12+, before any slow native start.
-        startForegroundCompat()
-
-        if (!nativeStart(configPath)) {
-            Log.e(TAG, "core failed to start with config=$configPath")
+        if (intent?.action == ACTION_STOP) {
+            Log.i(TAG, "stop requested from notification/UI")
+            teardown()
             stopSelf()
             return START_NOT_STICKY
         }
 
+        val configPath = intent?.getStringExtra(EXTRA_CONFIG_PATH)
+            ?: filesDir.absolutePath + "/config.toml"
+        lastStartupFailure = null
+
+        // Foreground notification must go up promptly before blocking startup.
+        startForegroundCompat()
+
+        if (running.get()) {
+            return START_STICKY
+        }
+
+        // Run nativeStart + TUN setup off the main thread so slow bootstrap
+        // never triggers an ANR and MainActivity can display STARTING state.
+        lifecycleExecutor.execute { startWorker(configPath) }
+        return START_STICKY
+    }
+
+    private fun startWorker(configPath: String) {
+        if (running.get()) return
+
+        if (!nativeStart(configPath)) {
+            Log.e(TAG, "core failed to start with config=$configPath")
+            stopForegroundCompat()
+            stopSelf()
+            return
+        }
+
         val builder = Builder()
-            // DNS-only: route only the DNS address into the TUN and
-            // advertise it as DNS. Everything else keeps the
-            // physical route, so no non-DNS traffic leaks in.
             .addAddress(TUN_HOST, 128)
             .addRoute(DNS_HOST, 128)
             .addDnsServer(DNS_HOST)
             .setSession("MyDns")
             .setBlocking(false)
 
-        tun = try {
+        val established = try {
             builder.establish()
         } catch (e: Exception) {
             Log.e(TAG, "establish failed", e)
             null
         }
 
-        if (tun == null) {
+        if (established == null) {
             Log.e(TAG, "TUN establish returned null — stopping core")
+            lastStartupFailure = "VPN interface could not be opened — check VPN permissions"
             nativeStop()
+            stopForegroundCompat()
             stopSelf()
-            return START_NOT_STICKY
+            return
         }
 
+        tun = established
+        packetExecutor = Executors.newFixedThreadPool(4)
         running.set(true)
         startForwarder()
         Log.i(
             TAG,
             "running: DNS-only TUN up; forwarding $DNS_HOST:53 -> $CORE_HOST:$CORE_PORT",
         )
-        return START_STICKY
     }
 
     private fun startForwarder() {
@@ -164,11 +191,10 @@ class MyDnsService : VpnService() {
                         continue
                     }
                     val packet = buffer.copyOf(count)
-
                     try {
-                        packetExecutor.execute { handlePacket(packet) }
+                        packetExecutor?.execute { handlePacket(packet) }
                     } catch (e: Exception) {
-                        Log.e(TAG, "TUN packet dispatch failed", e)
+                        if (running.get()) Log.e(TAG, "TUN packet dispatch failed", e)
                     }
                 }
             } finally {
@@ -207,7 +233,6 @@ class MyDnsService : VpnService() {
         val payload = packet.copyOfRange(udpStart + 8, udpStart + udpLength)
         val key = UdpKey(sourceIp.copyOf(), sourcePort)
         val session = udpSessions.computeIfAbsent(key) { createUdpSession(key, sourceIp, sourcePort) }
-            ?: return
 
         val corePacket = DatagramPacket(payload, payload.size)
         corePacket.address = InetAddress.getByName(CORE_HOST)
@@ -260,7 +285,7 @@ class MyDnsService : VpnService() {
         val sequence = unsignedInt(packet, tcpStart + 4)
         val acknowledgement = unsignedInt(packet, tcpStart + 8)
         val connection = TcpConnection(sourceIp.copyOf(), sourcePort, sequence, acknowledgement)
-        packetExecutor.execute { forwardTcp(connection, isSyn, payload) }
+        packetExecutor?.execute { forwardTcp(connection, isSyn, payload) }
     }
 
     private data class TcpConnection(
@@ -273,7 +298,7 @@ class MyDnsService : VpnService() {
     private fun forwardTcp(connection: TcpConnection, isSyn: Boolean, payload: ByteArray) {
         var socket: Socket? = null
         try {
-            if (isSyn) return // A bare SYN has no DNS length prefix; real data follows.
+            if (isSyn) return
             if (payload.size < 2) return
             socket = Socket()
             socket.connect(InetSocketAddress(InetAddress.getByName(CORE_HOST), CORE_PORT), 5000)
@@ -314,7 +339,7 @@ class MyDnsService : VpnService() {
         putShort(packet, udpStart + 2, destinationPort)
         putShort(packet, udpStart + 4, 8 + payload.size)
         putShort(packet, udpStart + 6, transportChecksum(packet, 17, udpStart, 8 + payload.size))
-        packet.copyInto(packet, udpStart + 8, 0, payload.size)
+        payload.copyInto(packet, udpStart + 8)
         writeToTun(packet)
     }
 
@@ -402,10 +427,27 @@ class MyDnsService : VpnService() {
                 NotificationChannel(CHANNEL_ID, "MyDns", NotificationManager.IMPORTANCE_LOW)
             )
         }
+        val openIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val stopIntent = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, MyDnsService::class.java).apply { action = ACTION_STOP },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val stopAction = Notification.Action.Builder(null, "Stop", stopIntent).build()
         val notification = Notification.Builder(this, CHANNEL_ID)
-            .setContentTitle("MyDns berjalan")
-            .setContentText("DNS lokal aktif — semua query lewat upstream terenkripsi (PQC)")
-            .setSmallIcon(android.R.drawable.stat_sys_upload_done)
+            .setContentTitle("MyDns Active")
+            .setContentText("PQC-only encrypted DNS protection running")
+            .setSmallIcon(R.drawable.ic_stat_mydns)
+            .setColor(resources.getColor(R.color.mydns_accent, theme))
+            .setContentIntent(openIntent)
+            .addAction(stopAction)
+            .setOngoing(true)
             .build()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
@@ -414,14 +456,20 @@ class MyDnsService : VpnService() {
         }
     }
 
+    private fun stopForegroundCompat() {
+        stopForeground(STOP_FOREGROUND_REMOVE)
+    }
+
     override fun onRevoke() {
         Log.i(TAG, "revoked by system — stopping")
         teardown()
+        stopSelf()
         super.onRevoke()
     }
 
     override fun onDestroy() {
         teardown()
+        lifecycleExecutor.shutdownNow()
         super.onDestroy()
     }
 
@@ -431,7 +479,8 @@ class MyDnsService : VpnService() {
             removeUdpSession(key, session)
         }
         udpSessions.clear()
-        packetExecutor.shutdownNow()
+        packetExecutor?.shutdownNow()
+        packetExecutor = null
         try {
             tunThread?.interrupt()
         } catch (t: Throwable) {
@@ -450,10 +499,10 @@ class MyDnsService : VpnService() {
         } catch (t: Throwable) {
             Log.e(TAG, "nativeStop failed", t)
         }
+        stopForegroundCompat()
     }
 
     private fun dnsIpv6(): ByteArray {
-        // fd00::3 — see DNS_HOST.
         val bytes = ByteArray(16)
         bytes[0] = 0xfd.toByte()
         bytes[15] = 3
@@ -485,7 +534,6 @@ class MyDnsService : VpnService() {
         try {
             closeable?.close()
         } catch (_: Exception) {
-            // Teardown already reports the failure that matters.
         }
     }
 
@@ -493,7 +541,6 @@ class MyDnsService : VpnService() {
         try {
             socket?.close()
         } catch (_: Exception) {
-            // Teardown already reports the failure that matters.
         }
     }
 }

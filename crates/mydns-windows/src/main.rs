@@ -1,30 +1,114 @@
 //! MyDns Windows shell: ratatui TUI (control + observe) over the DNS
-//! swap. The TUI opens STOPPED; pressing S runs the same ordered plan
-//! as the old CLI (record DNS -> point iface at 127.0.0.1 -> start
-//! core, rollback on failure; stop restores DNS unconditionally).
+//! swap. The TUI opens STOPPED; pressing S runs the ordered start plan
+//! (record DNS -> point iface at 127.0.0.1 -> start core, rollback on
+//! failure; stop restores DNS unconditionally).
 //!
 //! ```text
-//! mydns <config.toml>
+//! mydns [config.toml]
 //! ```
 //!
-//! Honest notes:
-//! - Needs administrator privileges (Set-DnsClientServerAddress).
-//! - Killing the process without Q can leave DNS pointing at
-//!   127.0.0.1 — reset manually:
-//!   `Set-DnsClientServerAddress -InterfaceIndex <idx> -ResetServerAddresses`
-//! - Restore failure is a hard error (exit != 0), never silent success.
+//! When launched without arguments (e.g. double-clicking `mydns.exe`),
+//! looks for `config.toml` in the working directory or next to the
+//! executable, creating a safe default config if none exists yet.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
+use mydns_core::upstream::UpstreamCfg;
 use mydns_core::CoreHandle;
 use mydns_windows::dns;
 use mydns_windows::plan::{plan_start, plan_stop, Step};
 use mydns_windows::tui::{push_log, Cmd, LogRing, SharedUi};
 
 use std::os::windows::ffi::OsStrExt;
+
+const DEFAULT_CONFIG: &str = r#"# MyDns default configuration (auto-created on first launch).
+# Edit freely; mydns-dns.txt takes priority for upstream lists edited in the UI.
+
+[[upstreams]]
+protocol = "doh"
+host = "1.1.1.1"
+sni = "cloudflare-dns.com"
+port = 443
+path = "/dns-query"
+
+[[upstreams]]
+protocol = "dot"
+host = "8.8.8.8"
+sni = "dns.google"
+port = 853
+
+[keepalive]
+interval_secs = 30
+
+[server]
+bind = "127.0.0.1:53"
+"#;
+
+/// Resolve the config path to load. An explicit CLI argument is used verbatim;
+/// otherwise search `cwd`, `exe_dir`, and `localappdata\MyDns` for an existing
+/// `config.toml` before creating a default one in the first writable location.
+fn resolve_config_in(
+    arg: Option<String>,
+    cwd: Option<&Path>,
+    exe_dir: Option<&Path>,
+    local_app_data: Option<&Path>,
+) -> Result<(PathBuf, bool), String> {
+    if let Some(p) = arg {
+        return Ok((PathBuf::from(p), false));
+    }
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(d) = cwd {
+        search_dirs.push(d.to_path_buf());
+    }
+    if let Some(d) = exe_dir {
+        search_dirs.push(d.to_path_buf());
+    }
+    if let Some(d) = local_app_data {
+        search_dirs.push(d.join("MyDns"));
+    }
+
+    for dir in &search_dirs {
+        let candidate = dir.join("config.toml");
+        if candidate.is_file() {
+            return Ok((candidate, false));
+        }
+    }
+
+    // Prefer writing next to the executable first, then CWD, then LOCALAPPDATA.
+    let mut create_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(d) = exe_dir {
+        create_dirs.push(d.to_path_buf());
+    }
+    if let Some(d) = cwd {
+        create_dirs.push(d.to_path_buf());
+    }
+    if let Some(d) = local_app_data {
+        create_dirs.push(d.join("MyDns"));
+    }
+
+    let mut last_err = String::from("no writable location for default config.toml");
+    for dir in create_dirs {
+        let target = dir.join("config.toml");
+        let _ = std::fs::create_dir_all(&dir);
+        match std::fs::write(&target, DEFAULT_CONFIG) {
+            Ok(()) => return Ok((target, true)),
+            Err(e) => last_err = format!("{}: {e}", target.display()),
+        }
+    }
+    Err(last_err)
+}
+
+fn resolve_config_path(arg: Option<String>) -> Result<(PathBuf, bool), String> {
+    let cwd = std::env::current_dir().ok();
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    resolve_config_in(arg, cwd.as_deref(), exe_dir.as_deref(), local.as_deref())
+}
 
 fn is_elevated() -> bool {
     #[link(name = "shell32")]
@@ -34,19 +118,22 @@ fn is_elevated() -> bool {
     unsafe { IsUserAnAdmin() != 0 }
 }
 
-fn elevate_if_needed() {
+fn elevate_if_needed(config_path: &Path) {
     if is_elevated() {
         return;
     }
-    // Relaunch elevated via UAC ("runas"). Build a quoted command line
-    // from argv[1..]; the elevated copy re-enters main() with the same
-    // args and passes is_elevated(), so no loop guard is needed.
+    // Relaunch elevated via UAC ("runas") with the resolved config path so
+    // double-clicking mydns.exe preserves the exact config location even when
+    // the elevated process starts in System32.
     let mut cmdline: Vec<u16> = Vec::new();
-    for arg in std::env::args_os().skip(1) {
-        cmdline.push(0x22); // "
-        cmdline.extend(arg.as_os_str().encode_wide());
-        cmdline.push(0x22); // "
+    cmdline.push(0x22); // "
+    cmdline.extend(config_path.as_os_str().encode_wide());
+    cmdline.push(0x22); // "
+    for arg in std::env::args_os().skip(2) {
         cmdline.push(0x20); // space
+        cmdline.push(0x22);
+        cmdline.extend(arg.as_os_str().encode_wide());
+        cmdline.push(0x22);
     }
     cmdline.push(0);
     let exe: Vec<u16> = match std::env::current_exe() {
@@ -82,21 +169,24 @@ fn elevate_if_needed() {
     if r > 32 {
         std::process::exit(0); // elevated copy takes over
     }
-    eprintln!("mydns: administrator rights are required, and elevation was cancelled/failed.");
+    eprintln!("mydns: administrator rights are required, and elevation was cancelled or failed.");
     eprintln!("mydns: run PowerShell/cmd as Administrator, then: mydns <config.toml>");
     std::process::exit(1);
 }
 
 fn main() -> ExitCode {
-    let config_path = match std::env::args().nth(1) {
-        Some(p) => p,
-        None => {
+    let arg = std::env::args().nth(1);
+    let (resolved_path, created_default) = match resolve_config_path(arg) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("mydns: could not locate or create config.toml: {e}");
             eprintln!("usage: mydns <config.toml>");
             return ExitCode::FAILURE;
         }
     };
+    let config_path = resolved_path.to_string_lossy().into_owned();
 
-    elevate_if_needed();
+    elevate_if_needed(&resolved_path);
 
     // Core log sink -> TUI ring buffer. Registered before anything
     // else logs (incl. MYDNS_EXTRA_ROOT at first start) so no line is
@@ -106,10 +196,15 @@ fn main() -> ExitCode {
         let ring2 = ring.clone();
         mydns_core::set_log_sink(move |line| push_log(&ring2, stamped(line)));
     }
+    if created_default {
+        push_log(
+            &ring,
+            format!("mydns: created default config at {config_path}"),
+        );
+    }
     push_log(
         &ring,
-        "mydns: press S to start; stopping without Q can leave DNS at 127.0.0.1 (see header)"
-            .into(),
+        "mydns: press [S] to start; closing without [Q]/Ctrl-C can leave DNS at 127.0.0.1".into(),
     );
 
     // Pre-load only for the header bind address; every Start reloads
@@ -124,8 +219,8 @@ fn main() -> ExitCode {
 
     // Effective DNS list for the panel: mydns-dns.txt if it exists
     // and is non-empty, else the TOML [[upstreams]] (serialized).
-    // First Add/Remove seeds the WHOLE effective list into the file
-    // (spec #2) so TOML entries are never silently lost.
+    // First Add/Remove/Reorder seeds the WHOLE effective list into the file
+    // so TOML entries are never silently lost.
     let initial_rows = effective_rows(&config_path);
     let rows_broken = match &initial_rows {
         Ok(rows) => {
@@ -142,9 +237,8 @@ fn main() -> ExitCode {
     {
         let mut u = ui.lock().unwrap();
         u.rows = initial_rows.unwrap_or_default();
-        // ponytail: rows empty because the load FAILED (not because
-        // the list is empty) — Add/Remove must refuse to persist
-        // (would seed the file with a truncated list, spec #2).
+        // rows empty because the load FAILED (not because the list is empty) —
+        // Add/Remove/Reorder refuse to persist (seeding would truncate).
         u.rows_broken = rows_broken;
     }
     let (tx, rx) = mpsc::channel::<Cmd>();
@@ -171,6 +265,47 @@ fn main() -> ExitCode {
     }
 }
 
+/// Snapshot `ui.rows`, mark `pending_restart` if `core_running`, and persist
+/// atomically to `dns_path`. On write failure, restores `prev_rows` &
+/// `prev_pending` and logs the error loudly so UI never diverges from disk.
+fn persist_or_rollback(
+    ui: &SharedUi,
+    dns_path: &Path,
+    ring: &LogRing,
+    prev_rows: Vec<UpstreamCfg>,
+    prev_pending: bool,
+    success_log: Option<String>,
+) {
+    let snapshot: Vec<UpstreamCfg> = {
+        let u = ui.lock().unwrap();
+        u.rows
+            .iter()
+            .map(mydns_core::upstream::clone_upstream)
+            .collect()
+    };
+    if let Err(e) = mydns_core::config::write_dns_list(dns_path, &snapshot) {
+        let mut u = ui.lock().unwrap();
+        u.rows = prev_rows;
+        u.pending_restart = prev_pending;
+        drop(u);
+        push_log(
+            ring,
+            format!("mydns: FAILED to save mydns-dns.txt: {e} — change rolled back"),
+        );
+    } else {
+        if let Some(msg) = success_log {
+            push_log(ring, msg);
+        }
+        push_log(
+            ring,
+            format!(
+                "mydns: saved {} upstream(s) to mydns-dns.txt",
+                snapshot.len()
+            ),
+        );
+    }
+}
+
 fn spawn_core_thread(
     config_path: String,
     rx: mpsc::Receiver<Cmd>,
@@ -191,13 +326,17 @@ fn spawn_core_thread(
             match rx.recv_timeout(Duration::from_millis(250)) {
                 Ok(Cmd::Start) => {
                     if core.is_none() {
-                        ui.lock().unwrap().starting = true;
+                        {
+                            let mut u = ui.lock().unwrap();
+                            u.starting = true;
+                            u.last_error = None;
+                        }
                         match start_sequence(&rt, &config_path, &ring, &mut iface_cache) {
                             Ok((handle, iface, old_servers, started_rows)) => {
                                 push_log(
                                     &ring,
                                     format!(
-                                        "mydns: core listening on {} - press S to stop",
+                                        "mydns: core listening on {} — press [S] to stop",
                                         handle.local_addr()
                                     ),
                                 );
@@ -206,6 +345,7 @@ fn spawn_core_thread(
                                     u.running = true;
                                     u.starting = false;
                                     u.pending_restart = false;
+                                    u.last_error = None;
                                     u.iface = Some(iface);
                                     u.rows = started_rows;
                                     u.rows_broken = false;
@@ -216,7 +356,11 @@ fn spawn_core_thread(
                                 core = Some(handle);
                             }
                             Err(e) => {
-                                ui.lock().unwrap().starting = false;
+                                {
+                                    let mut u = ui.lock().unwrap();
+                                    u.starting = false;
+                                    u.last_error = Some(e.clone());
+                                }
                                 push_log(&ring, format!("mydns: start failed: {e}"));
                             }
                         }
@@ -236,31 +380,20 @@ fn spawn_core_thread(
                         .any(|r| mydns_core::upstream::same_upstream(r, &cfg))
                     {
                         drop(u);
-                        push_log(&ring, "mydns: add: sudah ada (duplicate)".into());
+                        push_log(&ring, "mydns: add: already configured (duplicate)".into());
                     } else {
-                        u.rows.push(cfg);
-                        let snapshot: Vec<_> = u
+                        let prev_rows: Vec<_> = u
                             .rows
                             .iter()
                             .map(mydns_core::upstream::clone_upstream)
                             .collect();
-                        let was_pending = u.pending_restart;
+                        let prev_pending = u.pending_restart;
+                        u.rows.push(cfg);
                         if core.is_some() {
                             u.pending_restart = true;
                         }
                         drop(u);
-                        if let Err(e) = mydns_core::config::write_dns_list(&dns_path, &snapshot) {
-                            // Roll back: UI must never show a list
-                            // that is not on disk (next Start reloads
-                            // disk and the edit would silently vanish).
-                            let mut u = ui.lock().unwrap();
-                            u.rows.pop();
-                            u.pending_restart = was_pending;
-                            drop(u);
-                            push_log(&ring, format!("mydns: FAILED to save mydns-dns.txt: {e} — change rolled back"));
-                        } else {
-                            push_log(&ring, format!("mydns: saved {} upstream(s) to mydns-dns.txt", snapshot.len()));
-                        }
+                        persist_or_rollback(&ui, &dns_path, &ring, prev_rows, prev_pending, None);
                     }
                 }
                 Ok(Cmd::Remove(idx)) => {
@@ -272,33 +405,93 @@ fn spawn_core_thread(
                             "mydns: remove refused — dns list failed to load at startup (fix config/file, restart)".into(),
                         );
                     } else if idx < u.rows.len() {
-                        let removed = u.rows.remove(idx);
-                        let snapshot: Vec<_> = u
+                        let prev_rows: Vec<_> = u
                             .rows
                             .iter()
                             .map(mydns_core::upstream::clone_upstream)
                             .collect();
-                        let was_pending = u.pending_restart;
+                        let prev_pending = u.pending_restart;
+                        let removed = u.rows.remove(idx);
                         if core.is_some() {
                             u.pending_restart = true;
                         }
                         drop(u);
+                        let msg = format!(
+                            "mydns: removed {}",
+                            mydns_core::upstream::dns_url_for(&removed)
+                        );
+                        persist_or_rollback(
+                            &ui,
+                            &dns_path,
+                            &ring,
+                            prev_rows,
+                            prev_pending,
+                            Some(msg),
+                        );
+                    }
+                }
+                Ok(Cmd::MoveUp(idx)) => {
+                    let mut u = ui.lock().unwrap();
+                    if u.rows_broken {
+                        drop(u);
                         push_log(
                             &ring,
-                            format!(
-                                "mydns: removed {}",
-                                mydns_core::upstream::dns_url_for(&removed)
-                            ),
+                            "mydns: reorder refused — dns list failed to load at startup (fix config/file, restart)".into(),
                         );
-                        if let Err(e) = mydns_core::config::write_dns_list(&dns_path, &snapshot) {
-                            let mut u = ui.lock().unwrap();
-                            u.rows.insert(idx, removed);
-                            u.pending_restart = was_pending;
-                            drop(u);
-                            push_log(&ring, format!("mydns: FAILED to save mydns-dns.txt: {e} — change rolled back"));
-                        } else {
-                            push_log(&ring, format!("mydns: saved {} upstream(s) to mydns-dns.txt", snapshot.len()));
+                    } else if idx > 0 && idx < u.rows.len() {
+                        let prev_rows: Vec<_> = u
+                            .rows
+                            .iter()
+                            .map(mydns_core::upstream::clone_upstream)
+                            .collect();
+                        let prev_pending = u.pending_restart;
+                        u.rows.swap(idx - 1, idx);
+                        if core.is_some() {
+                            u.pending_restart = true;
                         }
+                        drop(u);
+                        persist_or_rollback(
+                            &ui,
+                            &dns_path,
+                            &ring,
+                            prev_rows,
+                            prev_pending,
+                            Some(format!("mydns: moved upstream #{} to #{}", idx + 1, idx)),
+                        );
+                    }
+                }
+                Ok(Cmd::MoveDown(idx)) => {
+                    let mut u = ui.lock().unwrap();
+                    if u.rows_broken {
+                        drop(u);
+                        push_log(
+                            &ring,
+                            "mydns: reorder refused — dns list failed to load at startup (fix config/file, restart)".into(),
+                        );
+                    } else if idx + 1 < u.rows.len() {
+                        let prev_rows: Vec<_> = u
+                            .rows
+                            .iter()
+                            .map(mydns_core::upstream::clone_upstream)
+                            .collect();
+                        let prev_pending = u.pending_restart;
+                        u.rows.swap(idx, idx + 1);
+                        if core.is_some() {
+                            u.pending_restart = true;
+                        }
+                        drop(u);
+                        persist_or_rollback(
+                            &ui,
+                            &dns_path,
+                            &ring,
+                            prev_rows,
+                            prev_pending,
+                            Some(format!(
+                                "mydns: moved upstream #{} to #{}",
+                                idx + 1,
+                                idx + 2
+                            )),
+                        );
                     }
                 }
                 Ok(Cmd::Stop) => {
@@ -330,22 +523,17 @@ fn spawn_core_thread(
     })
 }
 
-/// Ordered start, exactly the old CLI plan: load config -> detect
-/// iface (lazily, cached) -> record DNS -> set DNS -> start core.
-/// SetDns failure propagates bare (nothing was changed); StartCore
-/// failure rolls DNS back immediately. On Err, caller stays STOPPED.
+/// Ordered start, exactly the CLI plan: load config -> detect iface (lazily,
+/// cached) -> record DNS -> set DNS -> start core. SetDns failure propagates
+/// bare (nothing changed); StartCore failure rolls DNS back immediately.
 fn start_sequence(
     rt: &tokio::runtime::Runtime,
     config_path: &str,
     ring: &LogRing,
     iface_cache: &mut Option<u32>,
-) -> Result<(CoreHandle, u32, Vec<String>, Vec<mydns_core::upstream::UpstreamCfg>), String> {
+) -> Result<(CoreHandle, u32, Vec<String>, Vec<UpstreamCfg>), String> {
     let mut cfg =
         mydns_core::config::load(Path::new(config_path)).map_err(|e| format!("config: {e}"))?;
-    // mydns-dns.txt, if present and non-empty, replaces the TOML
-    // upstream list entirely (spec §2). Missing/empty = TOML as-is.
-    // A bad line fails the Start loud (line number) — no silent TOML
-    // fallback. `cfg` is re-wrapped in Option for the Take idiom below.
     let list_path = mydns_core::config::dns_list_path(Path::new(config_path));
     let file_rows =
         mydns_core::config::load_dns_list(&list_path).map_err(|e| format!("dns list: {e}"))?;
@@ -357,10 +545,6 @@ fn start_sequence(
         cfg.upstreams = file_rows;
     }
     let mut cfg = Some(cfg);
-    // Snapshot of the exact list handed to the pool (after the
-    // file override above) — returned so the UI panel resyncs to
-    // the pool that actually started, never to a stale list joined
-    // by index onto wrong rows (reviewer Important).
     let started_rows: Vec<_> = cfg
         .as_ref()
         .expect("cfg present")
@@ -404,8 +588,6 @@ fn start_sequence(
                 match rt.block_on(mydns_core::start(c)) {
                     Ok(h) => handle = Some(h),
                     Err(e) => {
-                        // P0 rollback: DNS already points at localhost;
-                        // restore NOW or the machine has no working DNS.
                         let restore = dns::restore_dns(ifindex, &old_servers)
                             .map(|()| format!("DNS restored to {old_servers:?}"))
                             .unwrap_or_else(|re| {
@@ -421,12 +603,17 @@ fn start_sequence(
             _ => unreachable!("plan_start only yields Record/Set/Start"),
         }
     }
-    Ok((handle.expect("StartCore ran"), ifindex, old_servers, started_rows))
+    Ok((
+        handle.expect("StartCore ran"),
+        ifindex,
+        old_servers,
+        started_rows,
+    ))
 }
 
-/// Ordered stop: core shutdown first, DNS restore ALWAYS (even if
-/// shutdown errored). Restore failure is logged loudly and recorded
-/// in UiState so main exits nonzero after quit.
+/// Ordered stop: core shutdown first, DNS restore ALWAYS (even if shutdown
+/// errored). Restore failure is logged loudly and recorded in UiState so main
+/// exits nonzero after quit.
 fn stop_sequence(
     rt: &tokio::runtime::Runtime,
     core: &mut Option<CoreHandle>,
@@ -476,7 +663,7 @@ fn stop_sequence(
 
 /// Effective rows shown in the panel: `mydns-dns.txt` when it
 /// exists and parses non-empty, else TOML `[[upstreams]]`.
-fn effective_rows(config_path: &str) -> Result<Vec<mydns_core::upstream::UpstreamCfg>, String> {
+fn effective_rows(config_path: &str) -> Result<Vec<UpstreamCfg>, String> {
     let list_path = mydns_core::config::dns_list_path(Path::new(config_path));
     let file_rows =
         mydns_core::config::load_dns_list(&list_path).map_err(|e| format!("dns list: {e}"))?;
@@ -488,21 +675,86 @@ fn effective_rows(config_path: &str) -> Result<Vec<mydns_core::upstream::Upstrea
     Ok(cfg.upstreams)
 }
 
+#[cfg(windows)]
+fn local_hms() -> (u16, u16, u16) {
+    #[repr(C)]
+    #[derive(Default)]
+    struct SystemTime {
+        year: u16,
+        month: u16,
+        day_of_week: u16,
+        day: u16,
+        hour: u16,
+        minute: u16,
+        second: u16,
+        milliseconds: u16,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetLocalTime(st: *mut SystemTime);
+    }
+    let mut st = SystemTime::default();
+    unsafe { GetLocalTime(&mut st) };
+    (st.hour, st.minute, st.second)
+}
 
-/// `HH:MM:SS ` prefix for NEW sink lines only (ring lines from
-/// `push_log` elsewhere stay unstamped — spec §3, timestamps only
-/// on new incoming lines). ponytail: local-time via the Windows
-/// clock is overkill here; the sink stamps with UTC clock time.
-/// Upgrade path: chrono Local if users need local time.
-fn stamped(line: String) -> String {
+#[cfg(not(windows))]
+fn local_hms() -> (u16, u16, u16) {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() % 86_400)
+        .map(|d| (d.as_secs() % 86_400) as u16)
         .unwrap_or(0);
-    format!(
-        "{:02}:{:02}:{:02} {line}",
-        secs / 3600,
-        (secs % 3600) / 60,
-        secs % 60
-    )
+    (secs / 3600, (secs % 3600) / 60, secs % 60)
+}
+
+/// Local `HH:MM:SS ` prefix for incoming core sink lines.
+fn stamped(line: String) -> String {
+    let (h, m, s) = local_hms();
+    format!("{h:02}:{m:02}:{s:02} {line}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_config_reuses_existing_fallback_without_overwriting() {
+        let base = std::env::temp_dir().join(format!("mydns-win-cfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let cwd = base.join("cwd");
+        let exe = base.join("exe");
+        let local = base.join("local");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&exe).unwrap();
+        std::fs::create_dir_all(local.join("MyDns")).unwrap();
+
+        let existing = local.join("MyDns").join("config.toml");
+        std::fs::write(&existing, "# custom user file").unwrap();
+
+        let (picked, created) =
+            resolve_config_in(None, Some(&cwd), Some(&exe), Some(&local)).unwrap();
+        assert_eq!(picked, existing);
+        assert!(!created);
+        assert_eq!(
+            std::fs::read_to_string(&existing).unwrap(),
+            "# custom user file"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolve_config_creates_default_when_missing() {
+        let base = std::env::temp_dir().join(format!("mydns-win-new-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let cwd = base.join("cwd");
+        let exe = base.join("exe");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&exe).unwrap();
+
+        let (picked, created) = resolve_config_in(None, Some(&cwd), Some(&exe), None).unwrap();
+        assert_eq!(picked, exe.join("config.toml"));
+        assert!(created);
+        assert!(mydns_core::config::load(&picked).is_ok());
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

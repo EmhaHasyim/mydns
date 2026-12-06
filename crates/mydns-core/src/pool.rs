@@ -114,6 +114,9 @@ pub struct EntryStats {
     pub failures: u64,
     pub unresolved: bool,
     pub cooldown_active: bool,
+    /// Negotiated TLS/QUIC key-exchange group (e.g. `tls:X25519MLKEM768`),
+    /// or `None` before the first successful handshake.
+    pub pq_group: Option<String>,
 }
 
 struct Entry {
@@ -157,6 +160,7 @@ impl Entry {
             failures: b.upstream_failures,
             unresolved: b.unresolved,
             cooldown_active: b.cooldown_until.map(|t| t > now).unwrap_or(false),
+            pq_group: self.up.negotiated_group(),
         }
     }
 

@@ -3,20 +3,35 @@
 <resources>
     <style name="Theme.MyDns" parent="@android:style/Theme.Material.NoActionBar">
         <item name="android:windowBackground">@color/mydns_bg</item>
+        <item name="android:statusBarColor">@color/mydns_bg</item>
+        <item name="android:navigationBarColor">@color/mydns_bg</item>
         <item name="android:colorAccent">@color/mydns_accent</item>
         <item name="android:textColorPrimary">@color/mydns_text</item>
         <item name="android:textColorSecondary">@color/mydns_muted</item>
         <item name="android:fontFamily">@font/inter_regular</item>
+        <item name="android:windowDrawsSystemBarBackgrounds">true</item>
     </style>
 
     <style name="TextAppearance.MyDns.Title" parent="@android:style/TextAppearance.DeviceDefault.Large">
         <item name="android:fontFamily">@font/inter_semibold</item>
-        <item name="android:textSize">28sp</item>
+        <item name="android:textSize">20sp</item>
         <item name="android:textColor">@color/mydns_text</item>
     </style>
 
-    <style name="TextAppearance.MyDns.Status" parent="@android:style/TextAppearance.DeviceDefault.Medium">
+    <style name="TextAppearance.MyDns.Hero" parent="@android:style/TextAppearance.DeviceDefault.Medium">
+        <item name="android:fontFamily">@font/inter_semibold</item>
+        <item name="android:textSize">18sp</item>
+        <item name="android:textColor">@color/mydns_text</item>
+    </style>
+
+    <style name="TextAppearance.MyDns.Status" parent="@android:style/TextAppearance.DeviceDefault.Small">
         <item name="android:fontFamily">@font/inter_medium</item>
+        <item name="android:textSize">11sp</item>
+        <item name="android:textColor">@color/mydns_text</item>
+    </style>
+
+    <style name="TextAppearance.MyDns.Section" parent="@android:style/TextAppearance.DeviceDefault.Medium">
+        <item name="android:fontFamily">@font/inter_semibold</item>
         <item name="android:textSize">16sp</item>
         <item name="android:textColor">@color/mydns_text</item>
     </style>
@@ -29,13 +44,25 @@
 
     <style name="TextAppearance.MyDns.Muted" parent="@android:style/TextAppearance.DeviceDefault.Small">
         <item name="android:fontFamily">@font/inter_regular</item>
-        <item name="android:textSize">14sp</item>
+        <item name="android:textSize">13sp</item>
+        <item name="android:textColor">@color/mydns_muted</item>
+    </style>
+
+    <style name="TextAppearance.MyDns.Caption" parent="@android:style/TextAppearance.DeviceDefault.Small">
+        <item name="android:fontFamily">@font/inter_regular</item>
+        <item name="android:textSize">12sp</item>
         <item name="android:textColor">@color/mydns_muted</item>
     </style>
 
     <style name="TextAppearance.MyDns.Mono" parent="@android:style/TextAppearance.DeviceDefault.Medium">
         <item name="android:fontFamily">@font/jetbrains_mono_regular</item>
-        <item name="android:textSize">15sp</item>
+        <item name="android:textSize">14sp</item>
+        <item name="android:textColor">@color/mydns_text</item>
+    </style>
+
+    <style name="TextAppearance.MyDns.MonoSmall" parent="@android:style/TextAppearance.DeviceDefault.Small">
+        <item name="android:fontFamily">@font/jetbrains_mono_regular</item>
+        <item name="android:textSize">12sp</item>
         <item name="android:textColor">@color/mydns_text</item>
     </style>
 

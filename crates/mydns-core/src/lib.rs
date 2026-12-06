@@ -109,9 +109,15 @@ impl CoreHandle {
     }
 
     /// Per-upstream counters snapshot (attempts/successes/failures,
-    /// unresolved/cooldown flags) for UI hosts (Tahap 5 counters).
+    /// unresolved/cooldown flags, negotiated PQ group) for UI hosts.
     pub fn pool_stats(&self) -> Vec<pool::EntryStats> {
         self.pool.stats()
+    }
+
+    /// Clone of the active `Pool` handle for cross-thread UI observers
+    /// (such as the Android JNI stats poller) without owning `CoreHandle`.
+    pub fn pool_handle(&self) -> Arc<Pool> {
+        Arc::clone(&self.pool)
     }
 
     /// Stop server + keepalive. Upstream connections are dropped with the
