@@ -1,5 +1,5 @@
 # MyDns config example (§6). Copy to config.toml, edit, then run:
-#   mydns-windows config.toml        (as Administrator)
+#   mydns config.toml        (as Administrator)
 # Keys with unknown names are rejected, so typos fail loudly at startup.
 
 # DoH to Cloudflare (1.1.1.1). `sni` is required when host is an IP literal.

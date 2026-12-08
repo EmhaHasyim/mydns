@@ -14,22 +14,6 @@ use std::net::SocketAddr;
 use futures_util::StreamExt as _;
 use tokio::net::TcpListener;
 
-fn wire_query() -> Vec<u8> {
-    let mut p = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
-    p.extend([7, b'e', b'x', b'a', b'm', b'p', b'l', b'e']);
-    p.extend([3, b'c', b'o', b'm']);
-    p.push(0);
-    p.extend([0, 1, 0, 1]);
-    p
-}
-
-fn wire_response(query: &[u8]) -> Vec<u8> {
-    let mut r = query.to_vec();
-    r[2] |= 0x80;
-    r[3] = 0x80;
-    r
-}
-
 /// Server DoH test: TLS accept -> h2 server handshake -> per stream, baca
 /// body satu frame, balas body yang sama persis (echo), status 200
 /// (atau `status` terpilih untuk jalur error).
@@ -83,7 +67,8 @@ async fn spawn_doh_echo_server(status: u16) -> SocketAddr {
                             Err(_) => return,
                         };
                         if status == 200 {
-                            let _ = send.send_data(bytes::Bytes::from(wire_response(&buf)), true);
+                            let _ = send
+                                .send_data(bytes::Bytes::from(common::wire_response(&buf)), true);
                         } else {
                             let _ = send.send_data(bytes::Bytes::new(), true);
                         }
@@ -96,15 +81,12 @@ async fn spawn_doh_echo_server(status: u16) -> SocketAddr {
 }
 
 fn doh_cfg(addr: SocketAddr) -> mydns_core::upstream::UpstreamCfg {
-    mydns_core::upstream::UpstreamCfg {
-        protocol: mydns_core::upstream::Proto::Doh,
-        host: "127.0.0.1".into(),
-        addr: std::sync::Arc::new(std::sync::Mutex::new(None)),
-        port: addr.port(),
-        path: "/dns-query".into(),
-        sni: "localhost".into(),
-        root_store: common::root_store_with_test_cert(),
-    }
+    common::upstream_cfg(
+        mydns_core::upstream::Proto::Doh,
+        "127.0.0.1",
+        addr.port(),
+        common::root_store_with_test_cert(),
+    )
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -112,9 +94,9 @@ async fn doh_echo_roundtrip_and_keepalive() {
     use mydns_core::upstream::{DohUpstream, Upstream};
     let addr = spawn_doh_echo_server(200).await;
     let up = DohUpstream::new(doh_cfg(addr));
-    let q = wire_query();
+    let q = common::wire_query(0x1234);
     let resp = up.query(&q).await.expect("DoH echo harus berhasil");
-    assert_eq!(resp, wire_response(&q));
+    assert_eq!(resp, common::wire_response(&q));
     let resp2 = up.query(&q).await.expect("query kedua di koneksi sama");
     assert_eq!(resp2, resp);
     up.keepalive_ping().await.expect("keepalive DoH");
@@ -130,7 +112,7 @@ async fn doh_non200_is_http_error() {
     use mydns_core::upstream::{DohUpstream, UpError, Upstream};
     let addr = spawn_doh_echo_server(404).await;
     let up = DohUpstream::new(doh_cfg(addr));
-    match up.query(&wire_query()).await {
+    match up.query(&common::wire_query(0x1234)).await {
         Err(UpError::Http(404)) => {}
         other => panic!("harap Http(404), dapat: {other:?}"),
     }
@@ -207,7 +189,7 @@ async fn doh_dead_server_is_error_not_panic() {
     let port = l.local_addr().unwrap().port();
     drop(l);
     let up = DohUpstream::new(doh_cfg(SocketAddr::from(([127, 0, 0, 1], port))));
-    let r = up.query(&wire_query()).await;
+    let r = up.query(&common::wire_query(0x1234)).await;
     assert!(r.is_err(), "server mati harus Err, bukan panic/hang");
 }
 
@@ -218,7 +200,7 @@ async fn doh_oversized_body_is_badframe_not_oom() {
     // not accumulate an unbounded body.
     let addr = spawn_doh_bigbody_server(70_000).await;
     let up = DohUpstream::new(doh_cfg(addr));
-    match up.query(&wire_query()).await {
+    match up.query(&common::wire_query(0x1234)).await {
         Err(UpError::BadFrame(m)) => {
             assert!(m.contains("65535"), "error harus menyebut cap: {m}");
         }

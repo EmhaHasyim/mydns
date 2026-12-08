@@ -20,7 +20,7 @@ use mydns_core::upstream::UpstreamCfg;
 use mydns_core::CoreHandle;
 use mydns_windows::dns;
 use mydns_windows::plan::{plan_start, plan_stop, Step};
-use mydns_windows::tui::{push_log, Cmd, LogRing, SharedUi};
+use mydns_windows::tui::{lock_ui, push_log, Cmd, LogRing, SharedUi};
 
 use std::os::windows::ffi::OsStrExt;
 
@@ -235,7 +235,7 @@ fn main() -> ExitCode {
 
     let ui: SharedUi = Arc::new(Mutex::new(Default::default()));
     {
-        let mut u = ui.lock().unwrap();
+        let mut u = lock_ui(&ui);
         u.rows = initial_rows.unwrap_or_default();
         // rows empty because the load FAILED (not because the list is empty) —
         // Add/Remove/Reorder refuse to persist (seeding would truncate).
@@ -253,7 +253,7 @@ fn main() -> ExitCode {
         }
         Ok(()) => {
             let _ = core_thread.join();
-            let final_err = ui.lock().unwrap().final_restore_error.clone();
+            let final_err = lock_ui(&ui).final_restore_error.clone();
             match final_err {
                 Some(e) => {
                     eprintln!("mydns-windows: {e}");
@@ -277,14 +277,14 @@ fn persist_or_rollback(
     success_log: Option<String>,
 ) {
     let snapshot: Vec<UpstreamCfg> = {
-        let u = ui.lock().unwrap();
+        let u = lock_ui(ui);
         u.rows
             .iter()
             .map(mydns_core::upstream::clone_upstream)
             .collect()
     };
     if let Err(e) = mydns_core::config::write_dns_list(dns_path, &snapshot) {
-        let mut u = ui.lock().unwrap();
+        let mut u = lock_ui(ui);
         u.rows = prev_rows;
         u.pending_restart = prev_pending;
         drop(u);
@@ -304,6 +304,53 @@ fn persist_or_rollback(
             ),
         );
     }
+}
+
+/// Run a UI row mutation (`Add`/`Remove`/`MoveUp`/`MoveDown`), mark
+/// `pending_restart` when running, and persist atomically with rollback.
+fn mutate_rows(
+    ui: &SharedUi,
+    dns_path: &Path,
+    ring: &LogRing,
+    action_name: &str,
+    core_running: bool,
+    apply: impl FnOnce(&mut Vec<UpstreamCfg>) -> Result<Option<String>, String>,
+) {
+    let (prev_rows, prev_pending, success_log) = {
+        let mut u = lock_ui(ui);
+        if u.rows_broken {
+            drop(u);
+            push_log(
+                ring,
+                format!(
+                    "mydns: {action_name} refused — dns list failed to load at startup (fix config/file, restart)"
+                ),
+            );
+            return;
+        }
+        let prev_rows: Vec<_> = u
+            .rows
+            .iter()
+            .map(mydns_core::upstream::clone_upstream)
+            .collect();
+        let prev_pending = u.pending_restart;
+        match apply(&mut u.rows) {
+            Ok(msg) => {
+                if core_running {
+                    u.pending_restart = true;
+                }
+                (prev_rows, prev_pending, msg)
+            }
+            Err(msg) => {
+                drop(u);
+                if !msg.is_empty() {
+                    push_log(ring, msg);
+                }
+                return;
+            }
+        }
+    };
+    persist_or_rollback(ui, dns_path, ring, prev_rows, prev_pending, success_log);
 }
 
 fn spawn_core_thread(
@@ -327,7 +374,7 @@ fn spawn_core_thread(
                 Ok(Cmd::Start) => {
                     if core.is_none() {
                         {
-                            let mut u = ui.lock().unwrap();
+                            let mut u = lock_ui(&ui);
                             u.starting = true;
                             u.last_error = None;
                         }
@@ -341,7 +388,7 @@ fn spawn_core_thread(
                                     ),
                                 );
                                 {
-                                    let mut u = ui.lock().unwrap();
+                                    let mut u = lock_ui(&ui);
                                     u.running = true;
                                     u.starting = false;
                                     u.pending_restart = false;
@@ -357,7 +404,7 @@ fn spawn_core_thread(
                             }
                             Err(e) => {
                                 {
-                                    let mut u = ui.lock().unwrap();
+                                    let mut u = lock_ui(&ui);
                                     u.starting = false;
                                     u.last_error = Some(e.clone());
                                 }
@@ -367,132 +414,58 @@ fn spawn_core_thread(
                     }
                 }
                 Ok(Cmd::Add(cfg)) => {
-                    let mut u = ui.lock().unwrap();
-                    if u.rows_broken {
-                        drop(u);
-                        push_log(
-                            &ring,
-                            "mydns: add refused — dns list failed to load at startup (fix config/file, restart)".into(),
-                        );
-                    } else if u
-                        .rows
-                        .iter()
-                        .any(|r| mydns_core::upstream::same_upstream(r, &cfg))
-                    {
-                        drop(u);
-                        push_log(&ring, "mydns: add: already configured (duplicate)".into());
-                    } else {
-                        let prev_rows: Vec<_> = u
-                            .rows
+                    mutate_rows(&ui, &dns_path, &ring, "add", core.is_some(), |rows| {
+                        if rows
                             .iter()
-                            .map(mydns_core::upstream::clone_upstream)
-                            .collect();
-                        let prev_pending = u.pending_restart;
-                        u.rows.push(cfg);
-                        if core.is_some() {
-                            u.pending_restart = true;
+                            .any(|r| mydns_core::upstream::same_upstream(r, &cfg))
+                        {
+                            Err("mydns: add: already configured (duplicate)".into())
+                        } else {
+                            rows.push(cfg);
+                            Ok(None)
                         }
-                        drop(u);
-                        persist_or_rollback(&ui, &dns_path, &ring, prev_rows, prev_pending, None);
-                    }
+                    });
                 }
                 Ok(Cmd::Remove(idx)) => {
-                    let mut u = ui.lock().unwrap();
-                    if u.rows_broken {
-                        drop(u);
-                        push_log(
-                            &ring,
-                            "mydns: remove refused — dns list failed to load at startup (fix config/file, restart)".into(),
-                        );
-                    } else if idx < u.rows.len() {
-                        let prev_rows: Vec<_> = u
-                            .rows
-                            .iter()
-                            .map(mydns_core::upstream::clone_upstream)
-                            .collect();
-                        let prev_pending = u.pending_restart;
-                        let removed = u.rows.remove(idx);
-                        if core.is_some() {
-                            u.pending_restart = true;
+                    mutate_rows(&ui, &dns_path, &ring, "remove", core.is_some(), |rows| {
+                        if idx < rows.len() {
+                            let removed = rows.remove(idx);
+                            Ok(Some(format!(
+                                "mydns: removed {}",
+                                mydns_core::upstream::dns_url_for(&removed)
+                            )))
+                        } else {
+                            Err(String::new())
                         }
-                        drop(u);
-                        let msg = format!(
-                            "mydns: removed {}",
-                            mydns_core::upstream::dns_url_for(&removed)
-                        );
-                        persist_or_rollback(
-                            &ui,
-                            &dns_path,
-                            &ring,
-                            prev_rows,
-                            prev_pending,
-                            Some(msg),
-                        );
-                    }
+                    });
                 }
                 Ok(Cmd::MoveUp(idx)) => {
-                    let mut u = ui.lock().unwrap();
-                    if u.rows_broken {
-                        drop(u);
-                        push_log(
-                            &ring,
-                            "mydns: reorder refused — dns list failed to load at startup (fix config/file, restart)".into(),
-                        );
-                    } else if idx > 0 && idx < u.rows.len() {
-                        let prev_rows: Vec<_> = u
-                            .rows
-                            .iter()
-                            .map(mydns_core::upstream::clone_upstream)
-                            .collect();
-                        let prev_pending = u.pending_restart;
-                        u.rows.swap(idx - 1, idx);
-                        if core.is_some() {
-                            u.pending_restart = true;
+                    mutate_rows(&ui, &dns_path, &ring, "reorder", core.is_some(), |rows| {
+                        if idx > 0 && idx < rows.len() {
+                            rows.swap(idx - 1, idx);
+                            Ok(Some(format!(
+                                "mydns: moved upstream #{} to #{}",
+                                idx + 1,
+                                idx
+                            )))
+                        } else {
+                            Err(String::new())
                         }
-                        drop(u);
-                        persist_or_rollback(
-                            &ui,
-                            &dns_path,
-                            &ring,
-                            prev_rows,
-                            prev_pending,
-                            Some(format!("mydns: moved upstream #{} to #{}", idx + 1, idx)),
-                        );
-                    }
+                    });
                 }
                 Ok(Cmd::MoveDown(idx)) => {
-                    let mut u = ui.lock().unwrap();
-                    if u.rows_broken {
-                        drop(u);
-                        push_log(
-                            &ring,
-                            "mydns: reorder refused — dns list failed to load at startup (fix config/file, restart)".into(),
-                        );
-                    } else if idx + 1 < u.rows.len() {
-                        let prev_rows: Vec<_> = u
-                            .rows
-                            .iter()
-                            .map(mydns_core::upstream::clone_upstream)
-                            .collect();
-                        let prev_pending = u.pending_restart;
-                        u.rows.swap(idx, idx + 1);
-                        if core.is_some() {
-                            u.pending_restart = true;
-                        }
-                        drop(u);
-                        persist_or_rollback(
-                            &ui,
-                            &dns_path,
-                            &ring,
-                            prev_rows,
-                            prev_pending,
-                            Some(format!(
+                    mutate_rows(&ui, &dns_path, &ring, "reorder", core.is_some(), |rows| {
+                        if idx + 1 < rows.len() {
+                            rows.swap(idx, idx + 1);
+                            Ok(Some(format!(
                                 "mydns: moved upstream #{} to #{}",
                                 idx + 1,
                                 idx + 2
-                            )),
-                        );
-                    }
+                            )))
+                        } else {
+                            Err(String::new())
+                        }
+                    });
                 }
                 Ok(Cmd::Stop) => {
                     if core.is_some() {
@@ -509,7 +482,7 @@ fn spawn_core_thread(
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     if let Some(h) = &core {
                         let stats = h.pool_stats();
-                        ui.lock().unwrap().stats = stats;
+                        lock_ui(&ui).stats = stats;
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -645,7 +618,7 @@ fn stop_sequence(
     }
 
     {
-        let mut u = ui.lock().unwrap();
+        let mut u = lock_ui(ui);
         u.running = false;
         u.stats.clear();
         if let Some(e) = &restore_error {
@@ -756,5 +729,78 @@ mod tests {
         assert!(created);
         assert!(mydns_core::config::load(&picked).is_ok());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn effective_rows_prefers_non_empty_dns_list_and_falls_back_to_toml() {
+        let base = std::env::temp_dir().join(format!("mydns-win-eff-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let cfg_path = base.join("config.toml");
+        std::fs::write(&cfg_path, DEFAULT_CONFIG).unwrap();
+
+        let from_toml = effective_rows(cfg_path.to_str().unwrap()).unwrap();
+        assert_eq!(from_toml.len(), 2);
+
+        let dns_path = base.join("mydns-dns.txt");
+        std::fs::write(&dns_path, "quic://doh.tiar.app\n").unwrap();
+        let from_file = effective_rows(cfg_path.to_str().unwrap()).unwrap();
+        assert_eq!(from_file.len(), 1);
+        assert_eq!(from_file[0].host, "doh.tiar.app");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn mutate_rows_persists_and_rolls_back_on_write_failure() {
+        let base = std::env::temp_dir().join(format!("mydns-win-mut-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let ui: SharedUi = Arc::new(Mutex::new(Default::default()));
+        let ring = mydns_windows::tui::new_log_ring();
+        let first = mydns_core::upstream::parse_dns_url("quic://doh.tiar.app")
+            .unwrap()
+            .cfg;
+        let second = mydns_core::upstream::parse_dns_url("dot.tiar.app")
+            .unwrap()
+            .cfg;
+        lock_ui(&ui).rows.push(first);
+
+        let good_path = base.join("mydns-dns.txt");
+        mutate_rows(&ui, &good_path, &ring, "add", true, |rows| {
+            rows.push(second);
+            Ok(None)
+        });
+        assert_eq!(lock_ui(&ui).rows.len(), 2);
+        assert!(lock_ui(&ui).pending_restart);
+        assert!(std::fs::read_to_string(&good_path)
+            .unwrap()
+            .contains("tls://dot.tiar.app:853"));
+
+        // Passing an existing directory path forces write failure and rollback.
+        let bad_dir = base.join("cannot_write_here");
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        let third = mydns_core::upstream::parse_dns_url("doh.tiar.app")
+            .unwrap()
+            .cfg;
+        mutate_rows(&ui, &bad_dir, &ring, "add", true, |rows| {
+            rows.push(third);
+            Ok(None)
+        });
+        assert_eq!(
+            lock_ui(&ui).rows.len(),
+            2,
+            "failed write must roll back rows"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stamped_adds_hms_prefix() {
+        let s = stamped("hello".into());
+        assert_eq!(s.len(), 14);
+        assert_eq!(&s[2..3], ":");
+        assert_eq!(&s[5..6], ":");
+        assert!(s.ends_with(" hello"), "{s:?}");
     }
 }

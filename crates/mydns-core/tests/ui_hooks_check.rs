@@ -5,6 +5,8 @@
 //! Single test on purpose: the log sink is a process-global OnceLock,
 //! so this file registers it exactly once.
 
+mod common;
+
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -12,28 +14,6 @@ use std::time::Duration;
 use mydns_core::config::Config;
 use mydns_core::upstream::{Proto, UpstreamCfg};
 use tokio::net::UdpSocket;
-
-fn wire_query(id: u16) -> Vec<u8> {
-    let mut p = vec![
-        (id >> 8) as u8,
-        id as u8,
-        0x01,
-        0x00,
-        0,
-        1,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-    ];
-    p.extend([7, b'e', b'x', b'a', b'm', b'p', b'l', b'e']);
-    p.extend([3, b'c', b'o', b'm']);
-    p.push(0);
-    p.extend([0, 1, 0, 1]);
-    p
-}
 
 #[tokio::test(flavor = "current_thread")]
 async fn pool_stats_and_log_sink_observe_failure() {
@@ -67,7 +47,7 @@ async fn pool_stats_and_log_sink_observe_failure() {
     let srv: SocketAddr = core.local_addr();
     let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     sock.connect(srv).await.unwrap();
-    sock.send(&wire_query(0x5151)).await.unwrap();
+    sock.send(&common::wire_query(0x5151)).await.unwrap();
     let mut buf = [0u8; 2048];
     let (n, _) = tokio::time::timeout(Duration::from_secs(8), sock.recv_from(&mut buf))
         .await
@@ -75,7 +55,7 @@ async fn pool_stats_and_log_sink_observe_failure() {
         .unwrap();
     let resp = &buf[..n];
     assert!(
-        resp.len() >= 12 && resp[2] & 0x80 != 0 && resp[3] & 0x0F == 2,
+        common::is_servfail(resp),
         "dead upstream must yield SERVFAIL: {resp:02x?}"
     );
 
@@ -86,7 +66,9 @@ async fn pool_stats_and_log_sink_observe_failure() {
 
     let lines = captured.lock().unwrap().clone();
     assert!(
-        lines.iter().any(|l| l.contains("upstream") && l.contains("failed")),
+        lines
+            .iter()
+            .any(|l| l.contains("upstream") && l.contains("failed")),
         "sink must capture the pool failure line, got: {lines:?}"
     );
 

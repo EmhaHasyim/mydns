@@ -7,7 +7,7 @@
 //! error, not a silent skip. ponytail: ceiling is exactly these two
 //! labels; upgrade path is a maintained parser if a real need appears.
 
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::pki_types::CertificateDer;
 
 /// Decode every `CERTIFICATE` block in `pem` (no base64 crate — the
 /// decoder below is the smallest correct one: alphabet + padding).
@@ -16,14 +16,6 @@ pub fn certs(pem: &[u8]) -> Vec<CertificateDer<'static>> {
         .into_iter()
         .map(CertificateDer::from)
         .collect()
-}
-
-/// First `PRIVATE KEY` (PKCS#8) block, if any.
-pub fn pkcs8_key(pem: &[u8]) -> Option<PrivateKeyDer<'static>> {
-    blocks(pem, "PRIVATE KEY")
-        .into_iter()
-        .next()
-        .map(|der| PrivateKeyDer::Pkcs8(der.into()))
 }
 
 fn blocks(pem: &[u8], label: &str) -> Vec<Vec<u8>> {

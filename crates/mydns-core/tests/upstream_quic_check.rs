@@ -6,29 +6,10 @@ mod common;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use mydns_core::upstream::{Doh3Upstream, DoqUpstream, Proto, Upstream, UpstreamCfg};
+use mydns_core::upstream::{Doh3Upstream, DoqUpstream, Proto, Upstream};
 use quinn::crypto::rustls::QuicClientConfig;
 
 // ----- helpers -------------------------------------------------------------
-
-fn sample_query(id: u16) -> Vec<u8> {
-    let mut p = vec![0u8; 12];
-    p[0..2].copy_from_slice(&id.to_be_bytes());
-    p[2] = 0x01;
-    p[5] = 1;
-    p.extend([
-        7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o', b'm', 0,
-    ]);
-    p.extend([0, 1, 0, 1]);
-    p
-}
-
-fn echo_response(query: &[u8]) -> Vec<u8> {
-    let mut r = query.to_vec();
-    r[2] |= 0x80; // QR
-    r[3] = 0x80; // RA, RCODE=0
-    r
-}
 
 fn quic_client_config(
     root_store: &Arc<rustls::RootCertStore>,
@@ -91,7 +72,7 @@ async fn spawn_doq_server() -> SocketAddr {
                     let Ok(bytes) = recv.read_to_end(65535).await else {
                         continue;
                     };
-                    let resp = echo_response(&bytes);
+                    let resp = common::wire_response(&bytes);
                     let _ = send.write_all(&resp).await;
                     let _ = send.finish();
                 }
@@ -103,7 +84,7 @@ async fn spawn_doq_server() -> SocketAddr {
 
 // ----- DoH3 server ---------------------------------------------------------
 
-async fn spawn_doh3_server() -> SocketAddr {
+async fn spawn_doh3_server(status: u16) -> SocketAddr {
     let server_cfg = server_config(&[b"h3"]);
     let endpoint = quinn::Endpoint::server(server_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
     let addr = endpoint.local_addr().unwrap();
@@ -130,11 +111,13 @@ async fn spawn_doh3_server() -> SocketAddr {
                         use bytes::Buf as _;
                         body.extend_from_slice(chunk.chunk());
                     }
-                    let resp = echo_response(&body);
                     let _ = stream
-                        .send_response(http::Response::builder().status(200).body(()).unwrap())
+                        .send_response(http::Response::builder().status(status).body(()).unwrap())
                         .await;
-                    let _ = stream.send_data(bytes::Bytes::from(resp)).await;
+                    if status == 200 {
+                        let resp = common::wire_response(&body);
+                        let _ = stream.send_data(bytes::Bytes::from(resp)).await;
+                    }
                     let _ = stream.finish().await;
                 }
             });
@@ -153,15 +136,12 @@ async fn doq_echo_roundtrip_and_keepalive() {
     ));
 
     let up = DoqUpstream::new(
-        UpstreamCfg {
-            protocol: Proto::Doq,
-            host: "127.0.0.1".into(),
-            port: server_addr.port(),
-            path: "/dns-query".into(),
-            sni: "localhost".into(),
-            addr: std::sync::Arc::new(std::sync::Mutex::new(None)),
-            root_store: common::root_store_with_test_cert(),
-        },
+        common::upstream_cfg(
+            Proto::Doq,
+            "127.0.0.1",
+            server_addr.port(),
+            common::root_store_with_test_cert(),
+        ),
         endpoint.clone(),
         std::time::Duration::from_secs(30),
     );
@@ -169,7 +149,7 @@ async fn doq_echo_roundtrip_and_keepalive() {
     // no connection yet: ping must not dial
     up.keepalive_ping().await.expect("ping without conn is Ok");
 
-    let q = sample_query(0x1020);
+    let q = common::wire_query(0x1020);
     let resp = up.query(&q).await.expect("doq echo");
     assert_eq!(resp.len(), q.len());
     assert_eq!(&resp[0..2], &[0x10, 0x20]);
@@ -185,15 +165,11 @@ async fn doq_echo_roundtrip_and_keepalive() {
         Some("tls:X25519MLKEM768"),
         "DoQ harus melaporkan grup PQ ternegosiasi"
     );
-
-    // server records negotiated ALPN via handshake data — we only assert a
-    // QUIC connection exists here (close_reason None).
-    assert!(up.connection_closed_reason().is_none());
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn doh3_echo_roundtrip_and_keepalive() {
-    let server_addr = spawn_doh3_server().await;
+    let server_addr = spawn_doh3_server(200).await;
     let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
     endpoint.set_default_client_config(quic_client_config(
         &common::root_store_with_test_cert(),
@@ -201,21 +177,18 @@ async fn doh3_echo_roundtrip_and_keepalive() {
     ));
 
     let up = Doh3Upstream::new(
-        UpstreamCfg {
-            protocol: Proto::Doh3,
-            host: "127.0.0.1".into(),
-            port: server_addr.port(),
-            path: "/dns-query".into(),
-            sni: "localhost".into(),
-            addr: std::sync::Arc::new(std::sync::Mutex::new(None)),
-            root_store: common::root_store_with_test_cert(),
-        },
+        common::upstream_cfg(
+            Proto::Doh3,
+            "127.0.0.1",
+            server_addr.port(),
+            common::root_store_with_test_cert(),
+        ),
         endpoint.clone(),
         std::time::Duration::from_secs(30),
     );
 
     up.keepalive_ping().await.expect("ping without conn is Ok");
-    let q = sample_query(0x3030);
+    let q = common::wire_query(0x3030);
     let resp = up.query(&q).await.expect("doh3 echo");
     assert_eq!(&resp[0..2], &[0x30, 0x30]);
     up.keepalive_ping().await.expect("ping on live h3 conn");
@@ -227,6 +200,31 @@ async fn doh3_echo_roundtrip_and_keepalive() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn doh3_non200_is_http_error() {
+    use mydns_core::upstream::UpError;
+    let server_addr = spawn_doh3_server(502).await;
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    endpoint.set_default_client_config(quic_client_config(
+        &common::root_store_with_test_cert(),
+        &[b"h3"],
+    ));
+    let up = Doh3Upstream::new(
+        common::upstream_cfg(
+            Proto::Doh3,
+            "127.0.0.1",
+            server_addr.port(),
+            common::root_store_with_test_cert(),
+        ),
+        endpoint,
+        std::time::Duration::from_secs(30),
+    );
+    match up.query(&common::wire_query(0x3031)).await {
+        Err(UpError::Http(502)) => {}
+        other => panic!("expected Http(502), got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn doq_dead_server_is_error_not_panic() {
     let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
     endpoint.set_default_client_config(quic_client_config(
@@ -234,18 +232,15 @@ async fn doq_dead_server_is_error_not_panic() {
         &[b"doq"],
     ));
     let up = DoqUpstream::new(
-        UpstreamCfg {
-            protocol: Proto::Doq,
-            host: "127.0.0.1".into(),
-            port: 9,
-            path: "/dns-query".into(),
-            sni: "localhost".into(),
-            addr: std::sync::Arc::new(std::sync::Mutex::new(None)),
-            root_store: common::root_store_with_test_cert(),
-        },
+        common::upstream_cfg(
+            Proto::Doq,
+            "127.0.0.1",
+            9,
+            common::root_store_with_test_cert(),
+        ),
         endpoint,
         std::time::Duration::from_secs(30),
     );
-    let r = up.query(&sample_query(0x4040)).await;
+    let r = up.query(&common::wire_query(0x4040)).await;
     assert!(r.is_err(), "dead server must error, got {r:?}");
 }

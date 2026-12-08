@@ -32,8 +32,7 @@ pub(crate) fn emit_log(line: String) {
     }
 }
 
-// Core log line (UI design Tugas 2): format once, stderr always,
-// sink additionally when registered. Replaces bare `eprintln!`.
+// Core log line: format once, write to stderr, and forward to the optional UI sink.
 macro_rules! log {
     ($($t:tt)*) => {
         crate::emit_log(format!($($t)*))
@@ -62,7 +61,7 @@ impl std::error::Error for CoreError {}
 /// Start the core: build pool (bootstrap + one QUIC endpoint), bind local
 /// UDP+TCP server, spawn keepalive loop (if interval > 0).
 pub async fn start(config: Config) -> Result<CoreHandle, CoreError> {
-    // bind_addr is Copy; read it before upstreams keepalive move out.
+    // Copy scalar config fields before moving `upstreams` into Pool::build.
     let bind_addr = config.bind_addr;
     let keepalive_interval = config.keepalive_interval;
     let pool = Pool::build(

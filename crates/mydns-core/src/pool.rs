@@ -384,23 +384,15 @@ impl Pool {
         if !changed {
             return None;
         }
-        let (ok, fail): (u64, u64) = cur.iter().fold((0, 0), |(o, f), (_, s, fl)| {
-            (o + s, f + fl)
-        });
+        let (ok, fail): (u64, u64) = cur
+            .iter()
+            .fold((0, 0), |(o, f), (_, s, fl)| (o + s, f + fl));
         let mut line = format!("mydns: pool ok={ok} fail={fail}");
         for (label, s, f) in &cur {
             line.push_str(&format!(" | {label} ok={s} fail={f}"));
         }
         *prev = Some(cur);
         Some(line)
-    }
-
-    /// Diagnostic: negotiated kx group per entry (None before first handshake).
-    pub fn negotiated_groups(&self) -> Vec<(String, Option<String>)> {
-        self.entries
-            .iter()
-            .map(|e| (e.label.clone(), e.up.negotiated_group()))
-            .collect()
     }
 }
 
@@ -466,7 +458,10 @@ mod tests {
 
     #[test]
     fn unresolved_is_never_eligible() {
-        let mut b = Breaker { unresolved: true, ..Default::default() };
+        let mut b = Breaker {
+            unresolved: true,
+            ..Default::default()
+        };
         assert!(!b.eligible());
         b.on_success();
         assert!(!b.eligible(), "success must not clear unresolved");
@@ -494,10 +489,11 @@ mod tests {
         // entry-less pool — simpler: assert the compare logic via a
         // two-entry manual check is overkill; here we just verify an
         // empty pool yields no line.
-        let pool = Pool { entries: Vec::new() };
+        let pool = Pool {
+            entries: Vec::new(),
+        };
         let mut prev: Option<Vec<(String, u64, u64)>> = None;
         assert!(pool.stats_summary(&mut prev).is_none());
         assert!(pool.stats().is_empty());
-        assert!(pool.negotiated_groups().is_empty());
     }
 }

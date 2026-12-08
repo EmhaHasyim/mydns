@@ -20,38 +20,9 @@ use std::time::Duration;
 mod common;
 
 use mydns_core::config::Config;
-use mydns_core::upstream::{Proto, UpstreamCfg};
+use mydns_core::upstream::Proto;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
-
-fn wire_query(id: u16) -> Vec<u8> {
-    let mut p = vec![
-        (id >> 8) as u8,
-        id as u8,
-        0x01,
-        0x00,
-        0,
-        1,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-    ];
-    p.extend([7, b'e', b'x', b'a', b'm', b'p', b'l', b'e']);
-    p.extend([3, b'c', b'o', b'm']);
-    p.push(0);
-    p.extend([0, 1, 0, 1]);
-    p
-}
-
-fn wire_response(query: &[u8]) -> Vec<u8> {
-    let mut r = query.to_vec();
-    r[2] |= 0x80;
-    r[3] = 0x80;
-    r
-}
 
 /// Fake good DoT upstream (echo with QR). Counts received queries.
 async fn spawn_good_dot() -> (SocketAddr, Arc<AtomicUsize>) {
@@ -85,13 +56,9 @@ async fn spawn_good_dot() -> (SocketAddr, Arc<AtomicUsize>) {
                         return;
                     }
                     hits.fetch_add(1, Ordering::SeqCst);
-                    let resp = wire_response(&buf);
+                    let resp = common::wire_response(&buf);
                     let lb = (resp.len() as u16).to_be_bytes();
-                    if tls
-                        .write_all(&lb)
-                        .await
-                        .is_err()
-                    {
+                    if tls.write_all(&lb).await.is_err() {
                         return;
                     }
                     if tls.write_all(&resp).await.is_err() {
@@ -114,16 +81,8 @@ async fn dead_port() -> u16 {
     p
 }
 
-fn cfg_for(port: u16, root_store: Arc<rustls::RootCertStore>) -> UpstreamCfg {
-    UpstreamCfg {
-        protocol: Proto::Dot,
-        host: "127.0.0.1".into(),
-        addr: std::sync::Arc::new(std::sync::Mutex::new(None)),
-        port,
-        path: "/dns-query".into(),
-        sni: "localhost".into(),
-        root_store,
-    }
+fn cfg_for(port: u16, root_store: Arc<rustls::RootCertStore>) -> mydns_core::upstream::UpstreamCfg {
+    common::upstream_cfg(Proto::Dot, "127.0.0.1", port, root_store)
 }
 
 async fn udp_exchange(server: SocketAddr, query: &[u8], wait: Duration) -> Vec<u8> {
@@ -169,11 +128,15 @@ async fn e2e_dead_primary_circuit_opens_and_skips() {
     let srv = core.local_addr();
 
     for i in 1..=3u16 {
-        let q = wire_query(0x1000 + i);
+        let q = common::wire_query(0x1000 + i);
         let t0 = std::time::Instant::now();
         let resp = udp_exchange(srv, &q, Duration::from_secs(3)).await;
         let elapsed = t0.elapsed();
-        assert_eq!(resp, wire_response(&q), "query {i} must be served by entry 2");
+        assert_eq!(
+            resp,
+            common::wire_response(&q),
+            "query {i} must be served by entry 2"
+        );
         // Query #1 pays first-dial (+handshake) against BOTH entries and
         // may take ~2s on a debug build; queries #2/#3 must be fast:
         // entry 1 is circuit-open (skipped, no dial) and entry 2 reuses
@@ -209,17 +172,17 @@ async fn e2e_all_dead_still_servfail_fast_after_breaker_opens() {
     let core = mydns_core::start(cfg).await.expect("core starts");
     let srv = core.local_addr();
 
-    let q = wire_query(0x2001);
+    let q = common::wire_query(0x2001);
     let r1 = udp_exchange(srv, &q, Duration::from_secs(3)).await;
     assert!(
-        r1.len() >= 12 && r1[2] & 0x80 != 0 && r1[3] & 0x0F == 2,
+        common::is_servfail(&r1),
         "expected SERVFAIL, got: {r1:02x?}"
     );
     let t0 = std::time::Instant::now();
-    let r2 = udp_exchange(srv, &wire_query(0x2002), Duration::from_secs(3)).await;
+    let r2 = udp_exchange(srv, &common::wire_query(0x2002), Duration::from_secs(3)).await;
     let elapsed = t0.elapsed();
     assert!(
-        r2.len() >= 12 && r2[2] & 0x80 != 0 && r2[3] & 0x0F == 2,
+        common::is_servfail(&r2),
         "expected SERVFAIL (circuit open), got: {r2:02x?}"
     );
     assert!(

@@ -26,7 +26,7 @@ pub fn spawn(pool: Arc<Pool>, every: Duration) -> Option<tokio::task::JoinHandle
             if failures > 0 {
                 crate::log!("mydns: keepalive failures: {failures} (marked dead, lazy redial)");
             }
-            // Tahap 5: periodic counter summary, only on change.
+            // Periodic counter summary, logged only on change.
             if let Some(line) = pool.stats_summary(&mut prev_summary) {
                 crate::log!("{line}");
             }

@@ -10,7 +10,8 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::timeout;
 
 use super::{
-    https_uri, UpError, Upstream, UpstreamCfg, DIAL_TIMEOUT, MAX_RESPONSE_BODY, MINIMAL_QUERY,
+    append_doh_chunk, build_doh_request, check_doh_content_length, record_negotiated_group,
+    UpError, Upstream, UpstreamCfg, DIAL_TIMEOUT, MAX_RESPONSE_BODY, MINIMAL_QUERY,
 };
 
 // ---------------------------------------------------------------------------
@@ -81,14 +82,17 @@ async fn dial_quic(
         .await
         .map_err(|_| UpError::Dial("quic handshake timeout".into()))?
         .map_err(|e| UpError::Dial(format!("quic handshake: {e}")))?;
-    Ok((conn.clone(), negotiated_group_label(&conn)))
+    let group = negotiated_group_label(&conn);
+    Ok((conn, group))
 }
 
 /// Negotiated kx group label (`tls:<group>`) from quinn handshake data,
 /// `None` until the handshake data is ready (it is, right after connect).
 fn negotiated_group_label(conn: &quinn::Connection) -> Option<String> {
     let data = conn.handshake_data()?;
-    let hd = data.downcast::<quinn::crypto::rustls::HandshakeData>().ok()?;
+    let hd = data
+        .downcast::<quinn::crypto::rustls::HandshakeData>()
+        .ok()?;
     Some(format!("tls:{:?}", hd.negotiated_key_exchange_group))
 }
 
@@ -121,14 +125,6 @@ impl DoqUpstream {
         }
     }
 
-    /// Test/diagnostic surface: None while healthy, Some(reason) after close.
-    pub fn connection_closed_reason(&self) -> Option<String> {
-        self.conn.try_lock().ok().and_then(|g| {
-            g.as_ref()
-                .and_then(|c| c.close_reason().map(|e| e.to_string()))
-        })
-    }
-
     /// Get (dialing if needed) a connection clone + its generation.
     async fn take_conn(&self) -> Result<(quinn::Connection, u64), UpError> {
         let mut guard = self.conn.lock().await;
@@ -140,18 +136,13 @@ impl DoqUpstream {
                 self.keepalive_interval,
             )
             .await?;
-            if let Some(g) = &group {
-                crate::log!(
-                    "mydns: upstream {:?} {}:{} negotiated {g}",
-                    self.cfg.protocol,
-                    self.cfg.host,
-                    self.cfg.port
-                );
-            }
-            *self.group.lock().unwrap() = group;
+            record_negotiated_group(&self.group, &self.cfg, group);
             *guard = Some(conn);
         }
-        Ok((guard.as_ref().expect("just dialed").clone(), self.gen.load(Ordering::SeqCst)))
+        Ok((
+            guard.as_ref().expect("just dialed").clone(),
+            self.gen.load(Ordering::SeqCst),
+        ))
     }
 
     async fn drop_conn_if_current(&self, gen: u64) {
@@ -223,7 +214,7 @@ impl Upstream for DoqUpstream {
     }
 
     fn negotiated_group(&self) -> Option<String> {
-        self.group.try_lock().ok().and_then(|g| g.clone())
+        self.group.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }
 
@@ -265,16 +256,9 @@ impl Doh3Upstream {
     async fn dial(
         &self,
     ) -> Result<h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>, UpError> {
-        let (conn, group) = dial_quic(&self.endpoint, &self.cfg, &[b"h3"], self.keepalive_interval).await?;
-        if let Some(g) = &group {
-            crate::log!(
-                "mydns: upstream {:?} {}:{} negotiated {g}",
-                self.cfg.protocol,
-                self.cfg.host,
-                self.cfg.port
-            );
-        }
-        *self.group.lock().unwrap() = group;
+        let (conn, group) =
+            dial_quic(&self.endpoint, &self.cfg, &[b"h3"], self.keepalive_interval).await?;
+        record_negotiated_group(&self.group, &self.cfg, group);
         let (h3_conn, sender) = timeout(
             DIAL_TIMEOUT,
             h3::client::new(h3_quinn::Connection::new(conn)),
@@ -298,14 +282,7 @@ impl Doh3Upstream {
     ) -> Result<Vec<u8>, UpError> {
         use bytes::Buf as _;
         timeout(DIAL_TIMEOUT, async {
-            let req = http::Request::builder()
-                .method(http::Method::POST)
-                .uri(https_uri(&self.cfg))
-                .header("content-type", "application/dns-message")
-                .header("accept", "application/dns-message")
-                .header("content-length", wire.len().to_string())
-                .body(())
-                .map_err(|e| UpError::BadFrame(e.to_string()))?;
+            let req = build_doh_request(&self.cfg, wire.len())?;
             let mut stream = sender
                 .send_request(req)
                 .await
@@ -324,32 +301,17 @@ impl Doh3Upstream {
                 .map_err(|e| UpError::Io(format!("h3 response: {e}")))?;
             let status = resp.status();
             if status != http::StatusCode::OK {
+                crate::log!("mydns: doh3 http {status}");
                 return Err(UpError::Http(status.as_u16()));
             }
-            if let Some(cl) = resp.headers().get(http::header::CONTENT_LENGTH) {
-                if let Ok(n) = cl.to_str().unwrap_or("").parse::<usize>() {
-                    if n > MAX_RESPONSE_BODY {
-                        return Err(UpError::BadFrame(format!(
-                            "doh3 content-length {n} exceeds {MAX_RESPONSE_BODY} bytes"
-                        )));
-                    }
-                }
-            }
+            check_doh_content_length(resp.headers(), "doh3")?;
             let mut out = Vec::new();
             while let Some(chunk) = stream
                 .recv_data()
                 .await
                 .map_err(|e| UpError::Io(e.to_string()))?
             {
-            {
-                let bytes = chunk.chunk();
-                if out.len() + bytes.len() > MAX_RESPONSE_BODY {
-                    return Err(UpError::BadFrame(format!(
-                        "doh3 body exceeds {MAX_RESPONSE_BODY} bytes"
-                    )));
-                }
-                out.extend_from_slice(bytes);
-            }
+                append_doh_chunk(&mut out, chunk.chunk(), "doh3")?;
             }
             if out.is_empty() {
                 return Err(UpError::BadFrame("empty DoH3 body".into()));
@@ -364,15 +326,21 @@ impl Doh3Upstream {
     /// Lock held only to clone/dial.
     async fn take_sender(
         &self,
-    ) -> Result<(
-        h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>,
-        u64,
-    ), UpError> {
+    ) -> Result<
+        (
+            h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>,
+            u64,
+        ),
+        UpError,
+    > {
         let mut guard = self.sender.lock().await;
         if guard.is_none() {
             *guard = Some(self.dial().await?);
         }
-        Ok((guard.as_ref().expect("just dialed").clone(), self.gen.load(Ordering::SeqCst)))
+        Ok((
+            guard.as_ref().expect("just dialed").clone(),
+            self.gen.load(Ordering::SeqCst),
+        ))
     }
 
     async fn drop_conn_if_current(&self, gen: u64) {
@@ -425,6 +393,6 @@ impl Upstream for Doh3Upstream {
     }
 
     fn negotiated_group(&self) -> Option<String> {
-        self.group.try_lock().ok().and_then(|g| g.clone())
+        self.group.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }

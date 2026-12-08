@@ -1,13 +1,14 @@
 //! DNS-over-HTTPS (RFC 8484) over HTTP/2. Split from upstream.rs in Tahap 6; behaviour unchanged.
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex as StdMutex;
 
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::timeout;
 
 use super::{
-    dial_tls_tcp, https_uri, UpError, Upstream, UpstreamCfg, DIAL_TIMEOUT, MAX_RESPONSE_BODY,
-    MINIMAL_QUERY,
+    append_doh_chunk, build_doh_request, check_doh_content_length, dial_tls_tcp,
+    record_negotiated_group, UpError, Upstream, UpstreamCfg, DIAL_TIMEOUT, MINIMAL_QUERY,
 };
 /// DNS-over-HTTPS (RFC 8484) on HTTP/2 (RFC 9113): one TLS connection,
 /// one h2 stream per query on top of it. Method POST, body = wire bytes.
@@ -22,7 +23,7 @@ pub struct DohUpstream {
     cfg: UpstreamCfg,
     sender: AsyncMutex<Option<h2::client::SendRequest<bytes::Bytes>>>,
     gen: AtomicU64,
-    group: AsyncMutex<Option<String>>,
+    group: StdMutex<Option<String>>,
 }
 
 impl DohUpstream {
@@ -31,16 +32,13 @@ impl DohUpstream {
             cfg,
             sender: AsyncMutex::new(None),
             gen: AtomicU64::new(0),
-            group: AsyncMutex::new(None),
+            group: StdMutex::new(None),
         }
     }
 
     async fn dial(&self) -> Result<h2::client::SendRequest<bytes::Bytes>, UpError> {
         let (tls, group) = dial_tls_tcp(&self.cfg, &[b"h2"]).await?;
-        if let Some(g) = group {
-            crate::log!("mydns: upstream {:?} {}:{} negotiated {g}", self.cfg.protocol, self.cfg.host, self.cfg.port);
-            *self.group.lock().await = Some(g);
-        }
+        record_negotiated_group(&self.group, &self.cfg, group);
         let (sender, connection) = timeout(DIAL_TIMEOUT, h2::client::handshake(tls))
             .await
             .map_err(|_| UpError::Io("h2 handshake timeout".into()))?
@@ -61,14 +59,7 @@ impl DohUpstream {
         wire: &[u8],
     ) -> Result<Vec<u8>, UpError> {
         timeout(DIAL_TIMEOUT, async {
-            let req = http::Request::builder()
-                .method(http::Method::POST)
-                .uri(https_uri(&self.cfg))
-                .header("content-type", "application/dns-message")
-                .header("accept", "application/dns-message")
-                .header("content-length", wire.len().to_string())
-                .body(())
-                .map_err(|e| UpError::BadFrame(e.to_string()))?;
+            let req = build_doh_request(&self.cfg, wire.len())?;
             let (resp_fut, mut send_stream) = sender
                 .send_request(req, false)
                 .map_err(|e| UpError::Io(format!("h2 stream closed: {e}")))?;
@@ -92,7 +83,9 @@ impl DohUpstream {
                 while let Some(chunk) = b.data().await {
                     if let Ok(c) = chunk {
                         txt.extend_from_slice(&c);
-                        if txt.len() > 512 { break; }
+                        if txt.len() > 512 {
+                            break;
+                        }
                     }
                 }
                 crate::log!(
@@ -103,28 +96,14 @@ impl DohUpstream {
                 );
                 return Err(UpError::Http(status.as_u16()));
             }
-            // Early reject (Tahap 4): a declared length over the cap can
-            // never be a valid DNS message — fail before reading a byte.
-            // (Accumulation below still caps chunked/lying servers.)
-            if let Some(cl) = resp.headers().get(http::header::CONTENT_LENGTH) {
-                if let Ok(n) = cl.to_str().unwrap_or("").parse::<usize>() {
-                    if n > MAX_RESPONSE_BODY {
-                        return Err(UpError::BadFrame(format!(
-                            "doh content-length {n} exceeds {MAX_RESPONSE_BODY} bytes"
-                        )));
-                    }
-                }
-            }
+            // Early reject: a declared length over the cap can never be a
+            // valid DNS message — fail before reading a byte.
+            check_doh_content_length(resp.headers(), "doh")?;
             let mut body = resp.into_body();
             let mut out = Vec::new();
             while let Some(chunk) = body.data().await {
                 let chunk = chunk.map_err(|e| UpError::Io(e.to_string()))?;
-                if out.len() + chunk.len() > MAX_RESPONSE_BODY {
-                    return Err(UpError::BadFrame(format!(
-                        "doh body exceeds {MAX_RESPONSE_BODY} bytes"
-                    )));
-                }
-                out.extend_from_slice(&chunk);
+                append_doh_chunk(&mut out, &chunk, "doh")?;
             }
             if out.is_empty() {
                 return Err(UpError::BadFrame("empty DoH body".into()));
@@ -137,14 +116,15 @@ impl DohUpstream {
 
     /// Get (dialing if needed) a sender clone + its generation.
     /// Lock held only here — microseconds.
-    async fn take_sender(
-        &self,
-    ) -> Result<(h2::client::SendRequest<bytes::Bytes>, u64), UpError> {
+    async fn take_sender(&self) -> Result<(h2::client::SendRequest<bytes::Bytes>, u64), UpError> {
         let mut guard = self.sender.lock().await;
         if guard.is_none() {
             *guard = Some(self.dial().await?);
         }
-        Ok((guard.as_ref().expect("just dialed").clone(), self.gen.load(Ordering::SeqCst)))
+        Ok((
+            guard.as_ref().expect("just dialed").clone(),
+            self.gen.load(Ordering::SeqCst),
+        ))
     }
 
     /// On failure, drop the cached sender — but only if it is still the
@@ -206,6 +186,6 @@ impl Upstream for DohUpstream {
     }
 
     fn negotiated_group(&self) -> Option<String> {
-        self.group.try_lock().ok().and_then(|g| g.clone())
+        self.group.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }

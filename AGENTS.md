@@ -37,6 +37,6 @@ cargo test --workspace
 
 ## Reference Pointers
 
-- **UI tokens, colors, typography, layout, and component rules** -> read [`DESIGN.md`](DESIGN.md) before touching `crates/mydns-windows/src/tui.rs` or `android/app/src/main/res/` / `MainActivity.kt`.
+- **UI tokens, colors, typography, layout, and component rules** -> read [`DESIGN.md`](DESIGN.md) before touching `crates/mydns-windows/src/tui/` or `android/app/src/main/res/` / `MainActivity.kt`.
 - **Android `.so` cross-compile, Gradle APK build, and emulator test workflow** -> read [`android/README-ANDROID.md`](android/README-ANDROID.md) before modifying JNI or Android build files.
 - **Audit evidence, roadmap, and specs** -> read [`docs/research/2026-12-06-core-audit-scorecard.md`](docs/research/2026-12-06-core-audit-scorecard.md) and [`docs/superpowers/specs/`](docs/superpowers/specs/). Note: `README.md` and early specs contain superseded v1 notes (classical PQ fallback, no-op TUN, Compose UI); current source code and commits `8ada816`, `fdf85df`, and `f75c5d3` are authoritative.

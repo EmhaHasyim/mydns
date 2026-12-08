@@ -2,22 +2,20 @@
 //! going through our own encrypted upstream (chicken-and-egg).
 //!
 //! IP literal → returned as-is, zero network.
-//! Hostname → ONE plain-DNS UDP query (A + AAAA) to the first working
-//! fallback (1.1.1.1 / 8.8.8.8), 3s timeout, answer validated with
-//! dns_wire; per fallback the éstablissement A result wins when the
-//! host prefers IPv4 delivery (tunnel/DNS cares little) — éstablissement
-//! ponytail: AAAA-only hosts still resolve via the AAAA answer;
-//! A preferred when both exist because our upstreams speak TCP/UDP
-//! sockets where family only matters for routing edges.
-//! Cache: in-memory HashMap with per-entry TTL (the answer's own TTL,
-//! clamped 60s..=3600s; expired entries re-resolve on next use).
-//! Total failure → BootError; the pool treats the upstream as unhealthy
-//! (no panic, no retry loop).
+//! Hostname → plain-DNS UDP queries (A, then AAAA fallback for IPv6-only
+//! hosts) to the first working fallback (1.1.1.1 / 8.8.8.8), 3s timeout,
+//! validated with `dns_wire`. `A` is preferred when both exist because
+//! upstreams speak TCP/UDP sockets where family only matters on IPv6-only
+//! networks.
+//! Cache: in-memory HashMap with per-entry TTL (clamped 60s..=3600s;
+//! expired entries re-resolve on next use).
+//! Total failure → `BootError`; the pool marks the entry unresolved and
+//! retries on keepalive ticks (no panic, no busy retry loop).
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Mutex as StdMutex;
 use std::time::{Duration, Instant};
 
 use tokio::net::UdpSocket;
@@ -123,7 +121,7 @@ pub async fn resolve_host(host: &str, fallback: [IpAddr; 2]) -> Result<IpAddr, B
                     return Ok(ip);
                 }
                 Ok(None) => continue, // answered but no usable record; next type/fallback
-                Err(_) => continue,    // timeout/io; try next type/fallback
+                Err(_) => continue,   // timeout/io; try next type/fallback
             }
         }
     }
@@ -138,7 +136,11 @@ const QTYPE_AAAA: u16 = 28;
 /// One plain-DNS query of `qtype` over UDP to `server`.
 /// Ok(None) = no usable answer; Ok(Some((ip, ttl))) = first matching
 /// record + its TTL (seconds).
-async fn query_type(host: &str, server: IpAddr, qtype: u16) -> Result<Option<(IpAddr, u32)>, BootError> {
+async fn query_type(
+    host: &str,
+    server: IpAddr,
+    qtype: u16,
+) -> Result<Option<(IpAddr, u32)>, BootError> {
     let sock = UdpSocket::bind("0.0.0.0:0")
         .await
         .map_err(|e| BootError::Io(e.to_string()))?;

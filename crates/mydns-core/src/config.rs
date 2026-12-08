@@ -1,10 +1,8 @@
-//! Config file loader (§6 spec): TOML kecil buatan sendiri, cukup untuk
-//! bentuk persis §6 — `[[upstreams]]` berulang + `[keepalive]`.
+//! Config file loader (§6 spec): minimal self-contained TOML parser for
+//! `[[upstreams]]`, `[keepalive]`, and `[server]`.
 //!
-//! ponytail: tanpa `serde`/`toml`. File ini hanya membaca 6 key string/int
-//! yang dikenal; key tak dikenal *ditolak* (error berbaris), baris tak
-//! dikenal = error.
-//! Upgrade path: crate `toml` bila config pengguna nyata butuh fitur penuh.
+//! No `serde`/`toml` dependency: accepts only the 7 known keys across those
+//! sections; unknown keys or malformed lines fail loudly with line numbers.
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};

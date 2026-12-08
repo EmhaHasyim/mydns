@@ -70,6 +70,35 @@ pub enum Proto {
     Doh3,
 }
 
+impl Proto {
+    pub const fn code(self) -> &'static str {
+        match self {
+            Proto::Dot => "DOT",
+            Proto::Doh => "DOH",
+            Proto::Doq => "DOQ",
+            Proto::Doh3 => "DOH3",
+        }
+    }
+
+    pub const fn scheme(self) -> &'static str {
+        match self {
+            Proto::Doh => "https",
+            Proto::Dot => "tls",
+            Proto::Doq => "quic",
+            Proto::Doh3 => "h3",
+        }
+    }
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Proto::Dot => "DoT",
+            Proto::Doh => "DoH",
+            Proto::Doq => "DoQ",
+            Proto::Doh3 => "DoH3",
+        }
+    }
+}
+
 /// Field-for-field the §6 spec config shape; Task 4's config.rs parses TOML
 /// into this exact struct (field names are the contract, per the plan).
 pub struct UpstreamCfg {
@@ -163,6 +192,66 @@ pub(crate) fn https_uri(cfg: &UpstreamCfg) -> String {
     }
 }
 
+pub(crate) fn record_negotiated_group(
+    group_cell: &std::sync::Mutex<Option<String>>,
+    cfg: &UpstreamCfg,
+    group: Option<String>,
+) {
+    if let Some(g) = &group {
+        crate::log!(
+            "mydns: upstream {:?} {}:{} negotiated {g}",
+            cfg.protocol,
+            cfg.host,
+            cfg.port
+        );
+    }
+    *group_cell.lock().unwrap_or_else(|e| e.into_inner()) = group;
+}
+
+pub(crate) fn build_doh_request(
+    cfg: &UpstreamCfg,
+    wire_len: usize,
+) -> Result<http::Request<()>, UpError> {
+    http::Request::builder()
+        .method(http::Method::POST)
+        .uri(https_uri(cfg))
+        .header("content-type", "application/dns-message")
+        .header("accept", "application/dns-message")
+        .header("content-length", wire_len.to_string())
+        .body(())
+        .map_err(|e| UpError::BadFrame(e.to_string()))
+}
+
+pub(crate) fn check_doh_content_length(
+    headers: &http::HeaderMap,
+    proto: &str,
+) -> Result<(), UpError> {
+    if let Some(cl) = headers.get(http::header::CONTENT_LENGTH) {
+        if let Ok(n) = cl.to_str().unwrap_or("").parse::<usize>() {
+            if n > MAX_RESPONSE_BODY {
+                return Err(UpError::BadFrame(format!(
+                    "{proto} content-length {n} exceeds {MAX_RESPONSE_BODY} bytes"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn append_doh_chunk(
+    out: &mut Vec<u8>,
+    chunk: &[u8],
+    proto: &str,
+) -> Result<(), UpError> {
+    if out.len() + chunk.len() > MAX_RESPONSE_BODY {
+        return Err(UpError::BadFrame(format!(
+            "{proto} body exceeds {MAX_RESPONSE_BODY} bytes"
+        )));
+    }
+    out.extend_from_slice(chunk);
+    Ok(())
+}
+
 /// Shared TCP+TLS dial for DoT/DoH (identical except ALPN). Returns the
 /// stream plus its negotiated-group label, if any.
 pub(crate) async fn dial_tls_tcp(
@@ -226,15 +315,6 @@ fn proto_default_port(p: Proto) -> u16 {
         Proto::Dot => 853,
         Proto::Doh | Proto::Doh3 => 443,
         Proto::Doq => 784,
-    }
-}
-
-fn proto_name(p: Proto) -> &'static str {
-    match p {
-        Proto::Dot => "DoT",
-        Proto::Doh => "DoH",
-        Proto::Doq => "DoQ",
-        Proto::Doh3 => "DoH3",
     }
 }
 
@@ -360,7 +440,7 @@ pub fn parse_dns_url(input: &str) -> Result<ParseOutcome, String> {
             if let Some(p) = &url_path {
                 warnings.push(format!(
                     "path {p:?} ignored for {} (only DoH/DoH3 use a path)",
-                    proto_name(protocol)
+                    protocol.display_name()
                 ));
             }
             default_path()
@@ -471,14 +551,8 @@ fn normalize_host(h: &str) -> Result<String, String> {
     if h.is_empty() {
         return Err("host is empty".into());
     }
-    if h.starts_with('.')
-        || h.ends_with('.') && h.len() > 1 && !h.ends_with("..") && h.parse::<IpAddr>().is_err()
-    {
-        // A single trailing dot is a legal FQDN root marker; only a
-        // leading dot is definitely wrong here.
-        if h.starts_with('.') {
-            return Err(format!("host {h:?} starts with a dot"));
-        }
+    if h.starts_with('.') {
+        return Err(format!("host {h:?} starts with a dot"));
     }
     if h.parse::<IpAddr>().is_ok() {
         return Ok(h.to_string());
@@ -495,12 +569,7 @@ fn normalize_host(h: &str) -> Result<String, String> {
 /// always-explicit port, `?sni=` only when sni ≠ host, path only
 /// for DoH/DoH3. parse(canonical) is a fixed point (round-trip test).
 pub fn dns_url_for(cfg: &UpstreamCfg) -> String {
-    let scheme = match cfg.protocol {
-        Proto::Doh => "https",
-        Proto::Dot => "tls",
-        Proto::Doq => "quic",
-        Proto::Doh3 => "h3",
-    };
+    let scheme = cfg.protocol.scheme();
     let host_disp = if cfg.host.contains(':') && !cfg.host.starts_with('[') {
         format!("[{}]", cfg.host)
     } else {

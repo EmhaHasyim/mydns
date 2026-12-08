@@ -11,38 +11,9 @@ use std::time::Duration;
 mod common;
 
 use mydns_core::config::Config;
-use mydns_core::upstream::{Proto, UpstreamCfg};
+use mydns_core::upstream::Proto;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-
-fn wire_query(id: u16) -> Vec<u8> {
-    let mut p = vec![
-        (id >> 8) as u8,
-        id as u8,
-        0x01,
-        0x00,
-        0,
-        1,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-    ];
-    p.extend([7, b'e', b'x', b'a', b'm', b'p', b'l', b'e']);
-    p.extend([3, b'c', b'o', b'm']);
-    p.push(0);
-    p.extend([0, 1, 0, 1]);
-    p
-}
-
-fn wire_response(query: &[u8]) -> Vec<u8> {
-    let mut r = query.to_vec();
-    r[2] |= 0x80;
-    r[3] = 0x80;
-    r
-}
 
 /// Fake DoT upstream. Behavior flag per server instance:
 /// - Good: echo a proper response.
@@ -88,7 +59,7 @@ async fn spawn_fake_dot(behavior: FakeBehavior) -> (SocketAddr, Arc<AtomicUsize>
                         return;
                     }
                     hits.fetch_add(1, Ordering::SeqCst);
-                    let mut resp = wire_response(&buf);
+                    let mut resp = common::wire_response(&buf);
                     match behavior {
                         FakeBehavior::WrongId => resp[0] ^= 0xFF,
                         FakeBehavior::Tc => resp[2] |= 0x02,
@@ -106,16 +77,11 @@ async fn spawn_fake_dot(behavior: FakeBehavior) -> (SocketAddr, Arc<AtomicUsize>
     (addr, hits)
 }
 
-fn cfg_for(addr: SocketAddr, root_store: Arc<rustls::RootCertStore>) -> UpstreamCfg {
-    UpstreamCfg {
-        protocol: Proto::Dot,
-        host: "127.0.0.1".into(),
-        addr: std::sync::Arc::new(std::sync::Mutex::new(None)),
-        port: addr.port(),
-        path: "/dns-query".into(),
-        sni: "localhost".into(),
-        root_store,
-    }
+fn cfg_for(
+    addr: SocketAddr,
+    root_store: Arc<rustls::RootCertStore>,
+) -> mydns_core::upstream::UpstreamCfg {
+    common::upstream_cfg(Proto::Dot, "127.0.0.1", addr.port(), root_store)
 }
 
 async fn udp_exchange(server: SocketAddr, query: &[u8]) -> Vec<u8> {
@@ -130,25 +96,26 @@ async fn udp_exchange(server: SocketAddr, query: &[u8]) -> Vec<u8> {
     buf[..n].to_vec()
 }
 
-fn is_servfail(resp: &[u8]) -> bool {
-    resp.len() >= 12 && resp[2] & 0x80 != 0 && resp[3] & 0x0F == 2
-}
-
 #[tokio::test(flavor = "current_thread")]
 async fn e2e_valid_query_reaches_upstream() {
     let (up_addr, hits) = spawn_fake_dot(FakeBehavior::Good).await;
     let cfg = Config {
-        upstreams: vec![cfg_for(up_addr, common::root_store_with_test_cert())],
+        upstreams: vec![common::upstream_cfg(
+            Proto::Dot,
+            "127.0.0.1",
+            up_addr.port(),
+            common::root_store_with_test_cert(),
+        )],
         keepalive_interval: Duration::ZERO,
         bind_addr: "127.0.0.1:0".parse().unwrap(),
     };
     let core = mydns_core::start(cfg).await.expect("core starts");
     let srv = core.local_addr();
-    let q = wire_query(0x1234);
+    let q = common::wire_query(0x1234);
     let resp = udp_exchange(srv, &q).await;
     assert_eq!(
         resp,
-        wire_response(&q),
+        common::wire_response(&q),
         "response must be upstream bytes unchanged"
     );
     assert_eq!(
@@ -174,7 +141,7 @@ async fn e2e_malformed_query_servfail_upstream_untouched() {
     bad.extend([0xC0, 0x0C, 0, 1, 0, 1]);
     let resp = udp_exchange(srv, &bad).await;
     assert!(
-        is_servfail(&resp),
+        common::is_servfail(&resp),
         "expected local SERVFAIL, got: {resp:02x?}"
     );
     assert_eq!(
@@ -199,11 +166,11 @@ async fn e2e_id_mismatch_falls_through_to_next_upstream() {
     };
     let core = mydns_core::start(cfg).await.expect("core starts");
     let srv = core.local_addr();
-    let q = wire_query(0x2222);
+    let q = common::wire_query(0x2222);
     let resp = udp_exchange(srv, &q).await;
     assert_eq!(
         resp,
-        wire_response(&q),
+        common::wire_response(&q),
         "must come from the second (good) upstream"
     );
     assert_eq!(good_hits.load(Ordering::SeqCst), 1);
@@ -220,7 +187,7 @@ async fn e2e_tcp_local_query_reaches_upstream() {
     };
     let core = mydns_core::start(cfg).await.expect("core starts");
     let mut tcp = TcpStream::connect(core.tcp_addr()).await.unwrap();
-    let q = wire_query(0x3333);
+    let q = common::wire_query(0x3333);
     let lb = (q.len() as u16).to_be_bytes();
     tcp.write_all(&lb).await.unwrap();
     tcp.write_all(&q).await.unwrap();
@@ -232,7 +199,7 @@ async fn e2e_tcp_local_query_reaches_upstream() {
     let n = u16::from_be_bytes(lenb) as usize;
     let mut buf = vec![0u8; n];
     tcp.read_exact(&mut buf).await.unwrap();
-    assert_eq!(buf, wire_response(&q));
+    assert_eq!(buf, common::wire_response(&q));
     assert_eq!(hits.load(Ordering::SeqCst), 1);
     core.shutdown().await;
 }
@@ -253,7 +220,7 @@ async fn e2e_tc_response_forwarded_not_servfail() {
     let core = mydns_core::start(cfg).await.expect("core starts");
     let srv = core.local_addr();
     // EDNS client advertising 4096 so the (short) TC response fits UDP.
-    let mut q = wire_query(0x4444);
+    let mut q = common::wire_query(0x4444);
     q[11] = 1; // ARCOUNT=1
     q.push(0);
     q.extend([0, 41, 0x10, 0x00, 0, 0, 0, 0, 0, 0]); // OPT, 4096
@@ -263,7 +230,7 @@ async fn e2e_tc_response_forwarded_not_servfail() {
         0x02,
         "TC must reach the client: {resp:02x?}"
     );
-    assert!(!is_servfail(&resp), "TC must not become SERVFAIL");
+    assert!(!common::is_servfail(&resp), "TC must not become SERVFAIL");
     assert_eq!(tc_hits.load(Ordering::SeqCst), 1);
     assert_eq!(
         good_hits.load(Ordering::SeqCst),

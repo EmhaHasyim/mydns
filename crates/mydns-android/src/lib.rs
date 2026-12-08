@@ -4,7 +4,7 @@
 //! - instance lifecycle: `nativeStart(configPath)` / `nativeStop()`
 //! - companion queries/helpers (`@JvmStatic`): `nativeState()`, `nativeLastError()`,
 //!   `nativeStats()`, `nativeLogs()`, `nativeParseDns(input)`,
-//!   `nativeEffectiveUpstreams(configPath)`, `nativeSaveDnsList(configPath, rawLines)`
+//!   `nativeDnsProfiles(configPath)`, `nativeSaveDnsSelection(configPath, rawLines, selectedIndex)`
 //!
 //! Ceilings & invariants:
 //! - One global core at a time. `IS_STARTING` / `IS_RUNNING` track lifecycle without
@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Once};
 
 use mydns_core::pool::Pool;
-use mydns_core::upstream::{dns_url_for, parse_dns_url, same_upstream, Proto, UpstreamCfg};
+use mydns_core::upstream::{dns_url_for, parse_dns_url, same_upstream, UpstreamCfg};
 
 /// Android app processes cannot bind TCP/UDP ports below 1024
 /// (`CAP_NET_BIND_SERVICE` is held by system services such as `netd`).
@@ -29,7 +29,7 @@ use mydns_core::upstream::{dns_url_for, parse_dns_url, same_upstream, Proto, Ups
 /// DNS queries arriving on the TUN to this unprivileged IPv6 loopback listener.
 pub const ANDROID_BIND: &str = "[::1]:15353";
 
-const LOG_CAP: usize = 100;
+const LOG_CAP: usize = 200;
 
 static STATE: StdMutex<Option<std::thread::JoinHandle<()>>> = StdMutex::new(None);
 static STOP_TX: StdMutex<Option<tokio::sync::oneshot::Sender<()>>> = StdMutex::new(None);
@@ -40,9 +40,22 @@ static LOG_INIT: Once = Once::new();
 static IS_STARTING: AtomicBool = AtomicBool::new(false);
 static IS_RUNNING: AtomicBool = AtomicBool::new(false);
 
+fn hms_prefix() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() % 86_400)
+        .unwrap_or(0);
+    format!(
+        "{:02}:{:02}:{:02}",
+        secs / 3600,
+        (secs % 3600) / 60,
+        secs % 60
+    )
+}
+
 fn push_android_log(line: String) {
     let mut q = LOG_RING.lock().unwrap_or_else(|p| p.into_inner());
-    q.push_back(line);
+    q.push_back(format!("{} {line}", hms_prefix()));
     while q.len() > LOG_CAP {
         q.pop_front();
     }
@@ -69,13 +82,51 @@ fn sanitize_field(s: &str) -> String {
     s.replace(['|', '\r', '\n'], " ")
 }
 
-fn proto_code(p: Proto) -> &'static str {
-    match p {
-        Proto::Doh => "DOH",
-        Proto::Dot => "DOT",
-        Proto::Doq => "DOQ",
-        Proto::Doh3 => "DOH3",
+fn profiles_list_path(config_path: &Path) -> PathBuf {
+    config_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|d| d.join("mydns-profiles.txt"))
+        .unwrap_or_else(|| PathBuf::from("mydns-profiles.txt"))
+}
+
+fn format_profile_row(u: &UpstreamCfg) -> String {
+    format!(
+        "{}|{}|{}|{}|{}|{}",
+        u.protocol.code(),
+        sanitize_field(&u.host),
+        u.port,
+        sanitize_field(&u.path),
+        sanitize_field(&u.sni),
+        sanitize_field(&dns_url_for(u)),
+    )
+}
+
+fn parse_dns_lines(raw_lines: &str) -> Result<Vec<UpstreamCfg>, String> {
+    let mut cfgs: Vec<UpstreamCfg> = Vec::new();
+    for (idx, raw) in raw_lines.lines().enumerate() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        match parse_dns_url(trimmed) {
+            Ok(out) => {
+                if cfgs
+                    .iter()
+                    .any(|existing| same_upstream(existing, &out.cfg))
+                {
+                    return Err(format!(
+                        "line {}: duplicate upstream ({})",
+                        idx + 1,
+                        sanitize_field(&dns_url_for(&out.cfg))
+                    ));
+                }
+                cfgs.push(out.cfg);
+            }
+            Err(e) => return Err(format!("line {}: {}", idx + 1, sanitize_field(&e))),
+        }
     }
+    Ok(cfgs)
 }
 
 /// Load the Android-effective configuration. A non-empty `mydns-dns.txt`
@@ -254,7 +305,7 @@ pub fn jni_parse_dns(input: &str) -> String {
             let warnings = out.warnings.join("; ");
             format!(
                 "OK|{}|{}|{}|{}|{}|{}|{}",
-                proto_code(out.cfg.protocol),
+                out.cfg.protocol.code(),
                 sanitize_field(&out.cfg.host),
                 out.cfg.port,
                 sanitize_field(&out.cfg.path),
@@ -279,11 +330,7 @@ pub fn jni_parse_dns(input: &str) -> String {
 /// - `ERR|<reason>`
 pub fn jni_dns_profiles(config_path: &str) -> String {
     let cfg_path = Path::new(config_path);
-    let profiles_file = cfg_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(|d| d.join("mydns-profiles.txt"))
-        .unwrap_or_else(|| PathBuf::from("mydns-profiles.txt"));
+    let profiles_file = profiles_list_path(cfg_path);
     let active_file = mydns_core::config::dns_list_path(cfg_path);
 
     let active_rows = match mydns_core::config::load_dns_list(&active_file) {
@@ -325,7 +372,9 @@ pub fn jni_dns_profiles(config_path: &str) -> String {
             pos
         } else {
             profiles.insert(0, mydns_core::upstream::clone_upstream(first_active));
-            let _ = mydns_core::config::write_dns_list(&profiles_file, &profiles);
+            if let Err(e) = mydns_core::config::write_dns_list(&profiles_file, &profiles) {
+                return format!("ERR|{}", sanitize_field(&e.to_string()));
+            }
             0
         }
     } else {
@@ -333,8 +382,8 @@ pub fn jni_dns_profiles(config_path: &str) -> String {
     };
 
     // Enforce single-entry active file (no fallback) when active_file differs.
-    let needs_active_sync = active_rows.len() != 1
-        || !same_upstream(&active_rows[0], &profiles[selected_idx]);
+    let needs_active_sync =
+        active_rows.len() != 1 || !same_upstream(&active_rows[0], &profiles[selected_idx]);
     if needs_active_sync {
         if let Err(e) =
             mydns_core::config::write_dns_list(&active_file, &profiles[selected_idx..=selected_idx])
@@ -347,15 +396,7 @@ pub fn jni_dns_profiles(config_path: &str) -> String {
     out.push("OK".to_string());
     out.push(selected_idx.to_string());
     for u in &profiles {
-        out.push(format!(
-            "{}|{}|{}|{}|{}|{}",
-            proto_code(u.protocol),
-            sanitize_field(&u.host),
-            u.port,
-            sanitize_field(&u.path),
-            sanitize_field(&u.sni),
-            sanitize_field(&dns_url_for(u)),
-        ));
+        out.push(format_profile_row(u));
     }
     out.join("\n")
 }
@@ -364,33 +405,13 @@ pub fn jni_dns_profiles(config_path: &str) -> String {
 /// selected entry (`selected_index`) to `mydns-dns.txt` (no fallback).
 /// Returns `OK|<count>|<clamped_selected_index>` or `ERR|<reason>`.
 pub fn jni_save_dns_selection(config_path: &str, raw_lines: &str, selected_index: i32) -> String {
-    let mut cfgs: Vec<UpstreamCfg> = Vec::new();
-    for (idx, raw) in raw_lines.lines().enumerate() {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        match parse_dns_url(trimmed) {
-            Ok(out) => {
-                if cfgs.iter().any(|existing| same_upstream(existing, &out.cfg)) {
-                    return format!(
-                        "ERR|line {}: duplicate upstream ({})",
-                        idx + 1,
-                        sanitize_field(&dns_url_for(&out.cfg))
-                    );
-                }
-                cfgs.push(out.cfg);
-            }
-            Err(e) => return format!("ERR|line {}: {}", idx + 1, sanitize_field(&e)),
-        }
-    }
+    let cfgs = match parse_dns_lines(raw_lines) {
+        Ok(c) => c,
+        Err(e) => return format!("ERR|{e}"),
+    };
 
     let cfg_path = Path::new(config_path);
-    let profiles_file = cfg_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(|d| d.join("mydns-profiles.txt"))
-        .unwrap_or_else(|| PathBuf::from("mydns-profiles.txt"));
+    let profiles_file = profiles_list_path(cfg_path);
     let active_file = mydns_core::config::dns_list_path(cfg_path);
 
     if let Err(e) = mydns_core::config::write_dns_list(&profiles_file, &cfgs) {
@@ -408,60 +429,6 @@ pub fn jni_save_dns_selection(config_path: &str, raw_lines: &str, selected_index
         return format!("ERR|{}", sanitize_field(&e.to_string()));
     }
     format!("OK|{}|{}", cfgs.len(), idx)
-}
-
-/// Load effective upstream rows (from `mydns-dns.txt` if non-empty, else `config.toml`):
-/// - `OK` followed by `PROTO|host|port|path|sni|canonical` lines
-/// - `ERR|<reason>`
-pub fn jni_effective_upstreams(config_path: &str) -> String {
-    let cfg = match effective_config(Path::new(config_path)) {
-        Ok(c) => c,
-        Err(e) => return format!("ERR|{}", sanitize_field(&e)),
-    };
-    let mut lines = Vec::with_capacity(cfg.upstreams.len() + 1);
-    lines.push("OK".to_string());
-    for u in &cfg.upstreams {
-        lines.push(format!(
-            "{}|{}|{}|{}|{}|{}",
-            proto_code(u.protocol),
-            sanitize_field(&u.host),
-            u.port,
-            sanitize_field(&u.path),
-            sanitize_field(&u.sni),
-            sanitize_field(&dns_url_for(u)),
-        ));
-    }
-    lines.join("\n")
-}
-
-/// Parse, deduplicate, and atomically persist `mydns-dns.txt` next to `config_path`.
-/// Returns `OK|<count>` or `ERR|<reason>`.
-pub fn jni_save_dns_list(config_path: &str, raw_lines: &str) -> String {
-    let mut cfgs: Vec<UpstreamCfg> = Vec::new();
-    for (idx, raw) in raw_lines.lines().enumerate() {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        match parse_dns_url(trimmed) {
-            Ok(out) => {
-                if cfgs.iter().any(|existing| same_upstream(existing, &out.cfg)) {
-                    return format!(
-                        "ERR|line {}: duplicate upstream ({})",
-                        idx + 1,
-                        sanitize_field(&dns_url_for(&out.cfg))
-                    );
-                }
-                cfgs.push(out.cfg);
-            }
-            Err(e) => return format!("ERR|line {}: {}", idx + 1, sanitize_field(&e)),
-        }
-    }
-    let list_path = mydns_core::config::dns_list_path(Path::new(config_path));
-    match mydns_core::config::write_dns_list(&list_path, &cfgs) {
-        Ok(()) => format!("OK|{}", cfgs.len()),
-        Err(e) => format!("ERR|{}", sanitize_field(&e.to_string())),
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -582,33 +549,8 @@ pub extern "system" fn Java_com_mydns_MyDnsService_nativeSaveDnsSelection(
         return make_jstring(&mut env, "ERR|invalid config path");
     };
     let lines = read_jstring(&mut env, &raw_lines).unwrap_or_default();
-    make_jstring(&mut env, &jni_save_dns_selection(&path, &lines, selected_index))
-}
-
-#[cfg(target_os = "android")]
-#[no_mangle]
-pub extern "system" fn Java_com_mydns_MyDnsService_nativeEffectiveUpstreams(
-    mut env: jni::JNIEnv,
-    _cls: jni::objects::JClass,
-    config_path: jni::objects::JString,
-) -> jni::sys::jstring {
-    let Some(path) = read_jstring(&mut env, &config_path) else {
-        return make_jstring(&mut env, "ERR|invalid config path");
-    };
-    make_jstring(&mut env, &jni_effective_upstreams(&path))
-}
-
-#[cfg(target_os = "android")]
-#[no_mangle]
-pub extern "system" fn Java_com_mydns_MyDnsService_nativeSaveDnsList(
-    mut env: jni::JNIEnv,
-    _cls: jni::objects::JClass,
-    config_path: jni::objects::JString,
-    raw_lines: jni::objects::JString,
-) -> jni::sys::jstring {
-    let Some(path) = read_jstring(&mut env, &config_path) else {
-        return make_jstring(&mut env, "ERR|invalid config path");
-    };
-    let lines = read_jstring(&mut env, &raw_lines).unwrap_or_default();
-    make_jstring(&mut env, &jni_save_dns_list(&path, &lines))
+    make_jstring(
+        &mut env,
+        &jni_save_dns_selection(&path, &lines, selected_index),
+    )
 }

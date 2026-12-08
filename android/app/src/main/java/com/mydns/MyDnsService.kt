@@ -57,6 +57,8 @@ class MyDnsService : VpnService() {
         private const val DNS_HOST = "fd00::3"
         private const val DNS_PORT = 53
         private const val MAX_PACKET = 65535
+        private const val UDP_SESSION_IDLE_MS = 60_000
+        private const val TCP_WINDOW = 65535
 
         @JvmStatic
         @Volatile
@@ -77,8 +79,6 @@ class MyDnsService : VpnService() {
             rawLines: String,
             selectedIndex: Int,
         ): String
-        @JvmStatic external fun nativeEffectiveUpstreams(configPath: String): String
-        @JvmStatic external fun nativeSaveDnsList(configPath: String, rawLines: String): String
     }
 
     private data class UdpKey(val sourceIp: ByteArray, val sourcePort: Int) {
@@ -232,7 +232,11 @@ class MyDnsService : VpnService() {
 
         val payload = packet.copyOfRange(udpStart + 8, udpStart + udpLength)
         val key = UdpKey(sourceIp.copyOf(), sourcePort)
-        val session = udpSessions.computeIfAbsent(key) { createUdpSession(key, sourceIp, sourcePort) }
+        var session = udpSessions.computeIfAbsent(key) { createUdpSession(key, sourceIp, sourcePort) }
+        if (session.closed) {
+            removeUdpSession(key, session)
+            session = udpSessions.computeIfAbsent(key) { createUdpSession(key, sourceIp, sourcePort) }
+        }
 
         val corePacket = DatagramPacket(payload, payload.size)
         corePacket.address = InetAddress.getByName(CORE_HOST)
@@ -248,13 +252,19 @@ class MyDnsService : VpnService() {
     private fun createUdpSession(key: UdpKey, sourceIp: ByteArray, sourcePort: Int): UdpSession {
         val socket = DatagramSocket(null)
         socket.bind(InetSocketAddress(InetAddress.getByName(CORE_HOST), 0))
+        socket.soTimeout = UDP_SESSION_IDLE_MS
         val session = UdpSession(key, sourceIp.copyOf(), sourcePort, socket)
         thread(name = "mydns-udp-${session.socket.localPort}", isDaemon = true) {
             val buffer = ByteArray(MAX_PACKET)
             try {
                 while (running.get() && !session.closed) {
                     val response = DatagramPacket(buffer, buffer.size)
-                    socket.receive(response)
+                    try {
+                        socket.receive(response)
+                    } catch (_: java.net.SocketTimeoutException) {
+                        // Reclaim idle per-source UDP sockets/threads cleanly.
+                        break
+                    }
                     val payload = response.data.copyOf(response.length)
                     writeUdpResponse(session.sourceIp, session.sourcePort, payload)
                 }
@@ -278,14 +288,33 @@ class MyDnsService : VpnService() {
         if (destinationPort != DNS_PORT || dataOffset < 20 || packet.size < tcpStart + dataOffset) return
 
         val flags = packet[tcpStart + 13].toInt() and 0xff
+        val isRst = flags and 0x04 != 0
+        if (isRst) return
         val isSyn = flags and 0x02 != 0
+        val isAck = flags and 0x10 != 0
+        val isFin = flags and 0x01 != 0
         val payload = packet.copyOfRange(tcpStart + dataOffset, packet.size)
-        if (!isSyn && payload.isEmpty()) return
+        if (!isSyn && !isFin && payload.isEmpty()) return
 
         val sequence = unsignedInt(packet, tcpStart + 4)
         val acknowledgement = unsignedInt(packet, tcpStart + 8)
         val connection = TcpConnection(sourceIp.copyOf(), sourcePort, sequence, acknowledgement)
-        packetExecutor?.execute { forwardTcp(connection, isSyn, payload) }
+        try {
+            packetExecutor?.execute {
+                when {
+                    isSyn && !isAck -> writeTcpControl(connection, 0x12, 1L, (sequence + 1L) and 0xffff_ffffL)
+                    payload.isNotEmpty() -> forwardTcp(connection, payload, isFin)
+                    isFin -> writeTcpControl(
+                        connection,
+                        0x10,
+                        acknowledgement,
+                        (sequence + 1L) and 0xffff_ffffL,
+                    )
+                }
+            }
+        } catch (e: Exception) {
+            if (running.get()) Log.e(TAG, "TCP packet dispatch failed", e)
+        }
     }
 
     private data class TcpConnection(
@@ -295,10 +324,9 @@ class MyDnsService : VpnService() {
         val acknowledgement: Long,
     )
 
-    private fun forwardTcp(connection: TcpConnection, isSyn: Boolean, payload: ByteArray) {
+    private fun forwardTcp(connection: TcpConnection, payload: ByteArray, clientFin: Boolean) {
         var socket: Socket? = null
         try {
-            if (isSyn) return
             if (payload.size < 2) return
             socket = Socket()
             socket.connect(InetSocketAddress(InetAddress.getByName(CORE_HOST), CORE_PORT), 5000)
@@ -312,7 +340,7 @@ class MyDnsService : VpnService() {
             val length = unsignedShort(lengthPrefix, 0)
             val response = ByteArray(length)
             readFully(input, response)
-            writeTcpResponse(connection, response)
+            writeTcpResponse(connection, payload.size, clientFin, response)
         } catch (e: Exception) {
             if (running.get()) Log.e(TAG, "TCP forward to core failed", e)
         } finally {
@@ -343,7 +371,29 @@ class MyDnsService : VpnService() {
         writeToTun(packet)
     }
 
-    private fun writeTcpResponse(connection: TcpConnection, payload: ByteArray) {
+    private fun writeTcpControl(connection: TcpConnection, flags: Int, seq: Long, ack: Long) {
+        val tcpHeaderLength = 20
+        val totalLength = 40 + tcpHeaderLength
+        val packet = ByteArray(totalLength)
+        writeIpv6Header(packet, 6, connection.sourceIp, tcpHeaderLength)
+        val tcpStart = 40
+        putShort(packet, tcpStart, DNS_PORT)
+        putShort(packet, tcpStart + 2, connection.sourcePort)
+        putInt(packet, tcpStart + 4, seq)
+        putInt(packet, tcpStart + 8, ack)
+        packet[tcpStart + 12] = (tcpHeaderLength / 4 shl 4).toByte()
+        packet[tcpStart + 13] = flags.toByte()
+        putShort(packet, tcpStart + 14, TCP_WINDOW)
+        putShort(packet, tcpStart + 16, transportChecksum(packet, 6, tcpStart, tcpHeaderLength))
+        writeToTun(packet)
+    }
+
+    private fun writeTcpResponse(
+        connection: TcpConnection,
+        requestLen: Int,
+        clientFin: Boolean,
+        payload: ByteArray,
+    ) {
         val framed = ByteArray(payload.size + 2)
         putShort(framed, 0, payload.size)
         payload.copyInto(framed, 2)
@@ -353,12 +403,14 @@ class MyDnsService : VpnService() {
         val packet = ByteArray(totalLength)
         writeIpv6Header(packet, 6, connection.sourceIp, tcpHeaderLength + framed.size)
         val tcpStart = 40
+        val ack = (connection.sequence + requestLen.toLong() + if (clientFin) 1L else 0L) and 0xffff_ffffL
         putShort(packet, tcpStart, DNS_PORT)
         putShort(packet, tcpStart + 2, connection.sourcePort)
         putInt(packet, tcpStart + 4, connection.acknowledgement)
-        putInt(packet, tcpStart + 8, connection.sequence + framed.size.toLong())
+        putInt(packet, tcpStart + 8, ack)
         packet[tcpStart + 12] = (tcpHeaderLength / 4 shl 4).toByte()
         packet[tcpStart + 13] = 0x18 // PSH + ACK
+        putShort(packet, tcpStart + 14, TCP_WINDOW)
         framed.copyInto(packet, tcpStart + tcpHeaderLength)
         putShort(
             packet,
@@ -366,6 +418,14 @@ class MyDnsService : VpnService() {
             transportChecksum(packet, 6, tcpStart, tcpHeaderLength + framed.size),
         )
         writeToTun(packet)
+        if (!clientFin) {
+            writeTcpControl(
+                connection,
+                0x11, // FIN + ACK
+                (connection.acknowledgement + framed.size.toLong()) and 0xffff_ffffL,
+                ack,
+            )
+        }
     }
 
     private fun writeIpv6Header(
@@ -422,11 +482,9 @@ class MyDnsService : VpnService() {
 
     private fun startForegroundCompat() {
         val manager = getSystemService(NotificationManager::class.java)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            manager.createNotificationChannel(
-                NotificationChannel(CHANNEL_ID, "MyDns", NotificationManager.IMPORTANCE_LOW)
-            )
-        }
+        manager.createNotificationChannel(
+            NotificationChannel(CHANNEL_ID, "MyDns", NotificationManager.IMPORTANCE_LOW)
+        )
         val openIntent = PendingIntent.getActivity(
             this,
             0,
@@ -449,7 +507,7 @@ class MyDnsService : VpnService() {
             .addAction(stopAction)
             .setOngoing(true)
             .build()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         } else {
             startForeground(NOTIFICATION_ID, notification)

@@ -5,21 +5,24 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::Semaphore;
+use tokio::time::timeout;
 
 use crate::dns_wire;
 use crate::pool::Pool;
 
-/// Max queries processed concurrently (Tahap 4): bounds spawned tasks so
-/// a flooding local client cannot grow memory without limit. UDP excess
-/// is dropped (query lost → client retries), TCP excess waits for a slot
-/// (bounded by the connection itself closing). ponytail: fixed 256 — a
-/// home forwarder never holds that many in flight; raise only with load
-/// evidence.
+/// Max queries/connections processed concurrently so a flooding local client
+/// cannot grow memory or tasks without limit.
 const MAX_INFLIGHT: usize = 256;
+/// Idle timeout between DNS frames on a local TCP connection so idle clients
+/// cannot hold semaphore permits indefinitely and starve UDP/TCP.
+const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Read timeout for the body of a DNS-over-TCP frame after its length prefix.
+const TCP_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct LocalServer {
     pool: Arc<Pool>,
@@ -44,8 +47,10 @@ impl LocalServer {
         })
         .map(|mut s| {
             let permits = Arc::new(Semaphore::new(MAX_INFLIGHT));
-            s.tasks.push(tokio::spawn(udp_loop(udp, s.pool.clone(), permits.clone())));
-            s.tasks.push(tokio::spawn(tcp_loop(tcp, s.pool.clone(), permits)));
+            s.tasks
+                .push(tokio::spawn(udp_loop(udp, s.pool.clone(), permits.clone())));
+            s.tasks
+                .push(tokio::spawn(tcp_loop(tcp, s.pool.clone(), permits)));
             s
         })
     }
@@ -66,10 +71,10 @@ impl LocalServer {
 
 /// One query → response bytes. TCP clients get the response as-is
 /// (no size limit, RFC 1035 §6.1). UDP clients get byte-identical
-/// pass-through *only* when it fits their advertised size (fileder
-/// 512 by default, or EDNS OPT): an oversized UDP datagram is
-/// silently dropped by the peer, so shrink it to the TC-form
-/// (`dns_wire::truncate_for_udp`) and let the client retry via TCP.
+/// pass-through *only* when it fits their advertised size (512 by
+/// default, or EDNS OPT): an oversized UDP datagram is silently dropped
+/// by the peer, so shrink it to the TC-form (`dns_wire::truncate_for_udp`)
+/// and let the client retry via TCP.
 async fn handle_query(pool: &Pool, query: &[u8], via_tcp: bool) -> Vec<u8> {
     // Malformed (pointer loop, truncated, …) → local SERVFAIL; the upstream
     // must never see it (Review Focus #1/#2).
@@ -120,20 +125,19 @@ async fn udp_loop(sock: UdpSocket, pool: Arc<Pool>, permits: Arc<Semaphore>) {
 
 async fn tcp_loop(listener: TcpListener, pool: Arc<Pool>, permits: Arc<Semaphore>) {
     loop {
+        // Acquire permit BEFORE accepting so excess connections wait in the
+        // OS listen backlog instead of spawning unbounded waiting tasks.
+        let permit = match permits.clone().acquire_owned().await {
+            Ok(p) => p,
+            Err(_) => return, // semaphore closed (shutdown)
+        };
         let (stream, _) = match listener.accept().await {
             Ok(v) => v,
             Err(_) => return,
         };
         let pool2 = pool.clone();
-        let permits2 = permits.clone();
-        // Same bound as UDP (Tahap 4): an accepted connection holds one
-        // permit for its lifetime; beyond the bound, new connections
-        // wait in the listen backlog (no unbounded spawn).
         tokio::spawn(async move {
-            let _permit = match permits2.acquire().await {
-                Ok(p) => p,
-                Err(_) => return, // semaphore closed (shutdown)
-            };
+            let _permit = permit;
             handle_tcp_conn(stream, pool2).await;
         });
     }
@@ -142,13 +146,15 @@ async fn tcp_loop(listener: TcpListener, pool: Arc<Pool>, permits: Arc<Semaphore
 async fn handle_tcp_conn(mut stream: TcpStream, pool: Arc<Pool>) {
     loop {
         let mut lenb = [0u8; 2];
-        if stream.read_exact(&mut lenb).await.is_err() {
-            return;
+        match timeout(TCP_IDLE_TIMEOUT, stream.read_exact(&mut lenb)).await {
+            Ok(Ok(_)) => {}
+            _ => return,
         }
         let n = u16::from_be_bytes(lenb) as usize;
         let mut buf = vec![0u8; n];
-        if stream.read_exact(&mut buf).await.is_err() {
-            return;
+        match timeout(TCP_FRAME_TIMEOUT, stream.read_exact(&mut buf)).await {
+            Ok(Ok(_)) => {}
+            _ => return,
         }
         let resp = handle_query(&pool, &buf, true).await;
         let mut out = Vec::with_capacity(2 + resp.len());

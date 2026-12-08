@@ -3,42 +3,20 @@ package com.mydns
 import android.Manifest
 import android.app.Activity
 import android.app.Dialog
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.content.res.ColorStateList
 import android.graphics.Color
-import android.graphics.drawable.ColorDrawable
-import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
-import android.graphics.drawable.RippleDrawable
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.text.Editable
-import android.text.InputType
-import android.text.SpannableStringBuilder
-import android.text.Spanned
 import android.text.TextUtils
-import android.text.TextWatcher
-import android.text.style.ForegroundColorSpan
 import android.view.Gravity
 import android.view.View
-import android.view.ViewGroup
-import android.view.Window
 import android.view.WindowInsets
-import android.view.WindowInsetsController
-import android.view.WindowManager
-import android.view.inputmethod.EditorInfo
-import android.widget.Button
-import android.widget.EditText
 import android.widget.FrameLayout
-import android.widget.HorizontalScrollView
-import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -55,7 +33,7 @@ import java.io.File
  */
 class MainActivity : Activity() {
 
-    private data class UpstreamItem(
+    internal data class UpstreamItem(
         val proto: String,
         val host: String,
         val port: Int,
@@ -64,7 +42,7 @@ class MainActivity : Activity() {
         val canonical: String,
     )
 
-    private data class StatItem(
+    internal data class StatItem(
         val label: String,
         val attempts: Long,
         val successes: Long,
@@ -95,23 +73,23 @@ class MainActivity : Activity() {
     private lateinit var pendingBanner: LinearLayout
     private lateinit var pendingBannerText: TextView
     private lateinit var upstreamListContainer: LinearLayout
-    private lateinit var logDot: View
+    internal lateinit var logDot: View
 
-    private var activeLogDialog: Dialog? = null
-    private var activeLogScroll: ScrollView? = null
-    private var activeLogText: TextView? = null
-    private var activeLogCopyBtn: TextView? = null
+    internal var activeLogDialog: Dialog? = null
+    internal var activeLogScroll: ScrollView? = null
+    internal var activeLogText: TextView? = null
+    internal var activeLogCopyBtn: TextView? = null
 
-    private val items = mutableListOf<UpstreamItem>()
-    private var selectedIndex: Int = 0
+    internal val items = mutableListOf<UpstreamItem>()
+    internal var selectedIndex: Int = 0
     private var pendingRestart: Boolean = false
     private var activeRunningHost: String? = null
     private var profileLoadError: String? = null
-    private var acknowledgedErrorLogs: String = ""
+    internal var acknowledgedErrorLogs: String = ""
     private var lastState: String = "STOPPED"
     private var lastRenderedTelemetryKey: String = ""
     private var lastRenderedListKey: String = ""
-    private var lastRenderedLogText: String = ""
+    internal var lastRenderedLogText: String = ""
 
     private val handler = Handler(Looper.getMainLooper())
     private val pollTask = object : Runnable {
@@ -130,87 +108,12 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun color(resId: Int): Int = resources.getColor(resId, theme)
-
-    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
-
-    private fun tintedIcon(resId: Int, tint: Int): Drawable {
-        return resources.getDrawable(resId, theme).mutate().apply {
-            setTint(tint)
-        }
-    }
-
-    private fun roundedBox(
-        fill: Int,
-        stroke: Int? = null,
-        strokeDp: Int = 1,
-        radiusDp: Int = 14,
-    ): GradientDrawable = GradientDrawable().apply {
-        setColor(fill)
-        if (stroke != null) {
-            setStroke(dp(strokeDp), stroke)
-        }
-        cornerRadius = dp(radiusDp).toFloat()
-    }
-
-    private fun alphaBox(baseColor: Int, bgAlpha: Int, borderAlpha: Int, radiusDp: Int): GradientDrawable {
-        val r = Color.red(baseColor)
-        val g = Color.green(baseColor)
-        val b = Color.blue(baseColor)
-        return GradientDrawable().apply {
-            setColor(Color.argb(bgAlpha, r, g, b))
-            setStroke(dp(1), Color.argb(borderAlpha, r, g, b))
-            cornerRadius = dp(radiusDp).toFloat()
-        }
-    }
-
-    private fun rippleBox(
-        fill: Int,
-        stroke: Int? = null,
-        strokeDp: Int = 1,
-        radiusDp: Int = 12,
-        rippleTint: Int = Color.argb(52, 50, 214, 165),
-    ): Drawable {
-        val content = roundedBox(fill, stroke, strokeDp, radiusDp)
-        val mask = roundedBox(Color.WHITE, null, 0, radiusDp)
-        return RippleDrawable(ColorStateList.valueOf(rippleTint), content, mask)
-    }
-
-    private fun modalWidthPx(maxDp: Int = 440): Int =
-        minOf((resources.displayMetrics.widthPixels * 0.92).toInt(), dp(maxDp))
-
-    private fun applyDarkSystemBars(bg: Int) {
-        window.decorView.setBackgroundColor(bg)
-        if (Build.VERSION.SDK_INT >= 29) {
-            window.isNavigationBarContrastEnforced = false
-            window.isStatusBarContrastEnforced = false
-        }
-        if (Build.VERSION.SDK_INT >= 30) {
-            window.setDecorFitsSystemWindows(false)
-            window.insetsController?.setSystemBarsAppearance(
-                0,
-                WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
-                    WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS,
-            )
-        }
-        @Suppress("DEPRECATION")
-        run {
-            window.statusBarColor = if (Build.VERSION.SDK_INT >= 35) Color.TRANSPARENT else bg
-            window.navigationBarColor = if (Build.VERSION.SDK_INT >= 35) Color.TRANSPARENT else bg
-        }
-    }
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         val bg = color(R.color.mydns_bg)
         val panel = color(R.color.mydns_panel)
         val border = color(R.color.mydns_panel_border)
-        val accent = color(R.color.mydns_accent)
-        val warn = color(R.color.mydns_warn)
-        val error = color(R.color.mydns_error)
-        val muted = color(R.color.mydns_muted)
-        val textCol = color(R.color.mydns_text)
 
         val scroll = ScrollView(this).apply {
             setBackgroundColor(bg)
@@ -236,7 +139,34 @@ class MainActivity : Activity() {
             insets
         }
 
-        // --- 1. Top App Bar (Logo + Wordmark + PQC badge + Logs Button) ---
+        upstreamListContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBox(panel, border, 1, 16)
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+        }
+
+        root.addView(buildTopBar())
+        root.addView(buildHeroCard())
+        root.addView(buildUpstreamsHeader())
+        root.addView(buildPendingBanner())
+        root.addView(upstreamListContainer)
+        scroll.addView(root)
+        setContentView(scroll)
+        applyDarkSystemBars(bg)
+
+        ensureDefaultConfig()
+        loadEffectiveUpstreams()
+        val state = refreshTelemetry()
+        schedulePollingIfActive(state)
+    }
+
+    private fun buildTopBar(): LinearLayout {
+        val panel = color(R.color.mydns_panel)
+        val border = color(R.color.mydns_panel_border)
+        val accent = color(R.color.mydns_accent)
+        val error = color(R.color.mydns_error)
+        val textCol = color(R.color.mydns_text)
+
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -280,17 +210,15 @@ class MainActivity : Activity() {
         }
         val logIcon = ImageView(this).apply {
             setImageDrawable(tintedIcon(R.drawable.ic_terminal, textCol))
-            val lp = FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER)
-            layoutParams = lp
+            layoutParams = FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER)
         }
         logDot = View(this).apply {
             background = roundedBox(error, null, 0, 999)
             visibility = View.GONE
-            val lp = FrameLayout.LayoutParams(dp(7), dp(7), Gravity.TOP or Gravity.END).apply {
+            layoutParams = FrameLayout.LayoutParams(dp(7), dp(7), Gravity.TOP or Gravity.END).apply {
                 topMargin = dp(9)
                 marginEnd = dp(9)
             }
-            layoutParams = lp
         }
         logBtnWrap.addView(logIcon)
         logBtnWrap.addView(logDot)
@@ -300,8 +228,16 @@ class MainActivity : Activity() {
         topBar.addView(pqcTag)
         topBar.addView(spacer)
         topBar.addView(logBtnWrap)
+        return topBar
+    }
 
-        // --- 2. Hero Protection Card ---
+    private fun buildHeroCard(): LinearLayout {
+        val panel = color(R.color.mydns_panel)
+        val border = color(R.color.mydns_panel_border)
+        val accent = color(R.color.mydns_accent)
+        val error = color(R.color.mydns_error)
+        val muted = color(R.color.mydns_muted)
+
         heroCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = roundedBox(panel, border, 1, 18)
@@ -318,7 +254,7 @@ class MainActivity : Activity() {
         }
         heroBadgeBg = LinearLayout(this).apply {
             gravity = Gravity.CENTER
-            background = roundedBox(Color.argb(255, 24, 33, 30), border, 1, 999)
+            background = roundedBox(subtleSurfaceColor(), border, 1, 999)
             layoutParams = LinearLayout.LayoutParams(dp(46), dp(46)).apply {
                 marginEnd = dp(14)
             }
@@ -425,8 +361,16 @@ class MainActivity : Activity() {
         heroCard.addView(telemetryRow)
         heroCard.addView(errorBanner)
         heroCard.addView(toggleButton)
+        return heroCard
+    }
 
-        // --- 3. Upstreams Section Header (directly on canvas) ---
+    private fun buildUpstreamsHeader(): LinearLayout {
+        val panel = color(R.color.mydns_panel)
+        val border = color(R.color.mydns_panel_border)
+        val accent = color(R.color.mydns_accent)
+        val muted = color(R.color.mydns_muted)
+        val textCol = color(R.color.mydns_text)
+
         val upHeader = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -499,7 +443,11 @@ class MainActivity : Activity() {
         upHeader.addView(countBadge)
         upHeader.addView(upSpacer)
         upHeader.addView(addOpenBtn)
+        return upHeader
+    }
 
+    private fun buildPendingBanner(): LinearLayout {
+        val warn = color(R.color.mydns_warn)
         pendingBanner = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -523,50 +471,7 @@ class MainActivity : Activity() {
         }
         pendingBanner.addView(pendingIcon)
         pendingBanner.addView(pendingBannerText)
-
-        // --- 4. Single Tonal Server Selector Container ---
-        upstreamListContainer = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = roundedBox(panel, border, 1, 16)
-            setPadding(dp(6), dp(6), dp(6), dp(6))
-        }
-
-        root.addView(topBar)
-        root.addView(heroCard)
-        root.addView(upHeader)
-        root.addView(pendingBanner)
-        root.addView(upstreamListContainer)
-        scroll.addView(root)
-        setContentView(scroll)
-        applyDarkSystemBars(bg)
-
-        ensureDefaultConfig()
-        loadEffectiveUpstreams()
-        val state = refreshTelemetry()
-        schedulePollingIfActive(state)
-    }
-
-    private fun statChip(iconRes: Int, iconTint: Int): Triple<LinearLayout, TextView, ImageView> {
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = roundedBox(color(R.color.mydns_input_bg), color(R.color.mydns_panel_border), 1, 10)
-            setPadding(dp(10), dp(8), dp(10), dp(8))
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        val icon = ImageView(this).apply {
-            setImageDrawable(tintedIcon(iconRes, iconTint))
-            layoutParams = LinearLayout.LayoutParams(dp(14), dp(14)).apply {
-                marginEnd = dp(6)
-            }
-        }
-        val label = TextView(this).apply {
-            setTextAppearance(R.style.TextAppearance_MyDns_Caption)
-            setTextColor(color(R.color.mydns_text))
-        }
-        box.addView(icon)
-        box.addView(label)
-        return Triple(box, label, icon)
+        return pendingBanner
     }
 
     override fun onResume() {
@@ -590,7 +495,7 @@ class MainActivity : Activity() {
         super.onDestroy()
     }
 
-    private fun configFile(): File = File(filesDir, "config.toml")
+    internal fun configFile(): File = File(filesDir, "config.toml")
 
     private fun ensureDefaultConfig() {
         val f = configFile()
@@ -682,523 +587,12 @@ class MainActivity : Activity() {
         handler.postDelayed(pollTask, 250L)
     }
 
-    // --- Modal: Add Upstream ---
-    private fun showAddUpstreamDialog() {
-        val bg = color(R.color.mydns_bg)
-        val panelFill = Color.argb(255, 21, 29, 26)
-        val inputBg = color(R.color.mydns_input_bg)
-        val border = color(R.color.mydns_panel_border)
-        val modalBorder = Color.argb(255, 44, 64, 56)
-        val accent = color(R.color.mydns_accent)
-        val errorCol = color(R.color.mydns_error)
-        val muted = color(R.color.mydns_muted)
-        val textCol = color(R.color.mydns_text)
-
-        val dialog = Dialog(this)
-        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
-        dialog.window?.apply {
-            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
-            setDimAmount(0.76f)
-            setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
-        }
-
-        val card = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            clipChildren = false
-            clipToPadding = false
-            elevation = dp(16).toFloat()
-            background = roundedBox(panelFill, modalBorder, 1, 18)
-            setPadding(dp(20), dp(16), dp(20), dp(20))
-        }
-
-        val header = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { bottomMargin = dp(12) }
-        }
-        val titleIcon = ImageView(this).apply {
-            setImageDrawable(tintedIcon(R.drawable.ic_plus, accent))
-            layoutParams = LinearLayout.LayoutParams(dp(18), dp(18)).apply { marginEnd = dp(8) }
-        }
-        val titleText = TextView(this).apply {
-            text = "Add Upstream"
-            setTextAppearance(R.style.TextAppearance_MyDns_Section)
-            textSize = 17f
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        val closeBtn = ImageButton(this).apply {
-            setImageDrawable(tintedIcon(R.drawable.ic_close, muted))
-            background = rippleBox(Color.TRANSPARENT, null, 0, 999)
-            scaleType = ImageView.ScaleType.CENTER_INSIDE
-            setPadding(dp(20), dp(14), dp(8), dp(14))
-            layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
-            contentDescription = "Close"
-            setOnClickListener { dialog.dismiss() }
-        }
-        header.addView(titleIcon)
-        header.addView(titleText)
-        header.addView(closeBtn)
-
-        val input = EditText(this).apply {
-            hint = "doh.tiar.app or https://1.1.1.1"
-            setTextAppearance(R.style.TextAppearance_MyDns_Mono)
-            setTextColor(textCol)
-            setHintTextColor(Color.argb(170, Color.red(muted), Color.green(muted), Color.blue(muted)))
-            isSingleLine = true
-            minHeight = dp(48)
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-            imeOptions = EditorInfo.IME_ACTION_DONE
-            background = roundedBox(inputBg, border, 1, 10)
-            setPadding(dp(12), dp(12), dp(12), dp(12))
-            setOnFocusChangeListener { v, hasFocus ->
-                v.background = roundedBox(inputBg, if (hasFocus) accent else border, 1, 10)
-            }
-        }
-
-        // Quick scheme prefix chips in monospace so mobile users don't type symbols manually.
-        val chipsScroll = HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { bottomMargin = dp(10) }
-        }
-        val chipsRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        val chipViews = mutableListOf<Pair<String, TextView>>()
-        fun updateSchemeHighlight(raw: String) {
-            val lower = raw.trim().lowercase()
-            for ((scheme, tv) in chipViews) {
-                val active = lower.startsWith(scheme)
-                if (active) {
-                    tv.setTextColor(accent)
-                    tv.background = rippleBox(
-                        Color.argb(34, Color.red(accent), Color.green(accent), Color.blue(accent)),
-                        accent,
-                        1,
-                        6,
-                    )
-                } else {
-                    tv.setTextColor(textCol)
-                    tv.background = rippleBox(inputBg, border, 1, 6)
-                }
-            }
-        }
-        for (scheme in listOf("https://", "tls://", "quic://", "h3://")) {
-            val chip = TextView(this).apply {
-                text = scheme
-                setTextAppearance(R.style.TextAppearance_MyDns_MonoSmall)
-                gravity = Gravity.CENTER
-                minimumHeight = dp(44)
-                setPadding(dp(12), dp(10), dp(12), dp(10))
-                isClickable = true
-                isFocusable = true
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                ).apply { marginEnd = dp(8) }
-                setOnClickListener {
-                    val cur = input.text.toString()
-                    val stripped = cur.substringAfter("://", cur)
-                    val next = "$scheme$stripped"
-                    input.setText(next)
-                    input.setSelection(next.length)
-                }
-            }
-            chipViews.add(scheme to chip)
-            chipsRow.addView(chip)
-        }
-        chipsScroll.addView(chipsRow)
-        updateSchemeHighlight("")
-
-        val previewRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply {
-                topMargin = dp(10)
-                bottomMargin = dp(16)
-            }
-        }
-        val previewIcon = ImageView(this).apply {
-            visibility = View.GONE
-            layoutParams = LinearLayout.LayoutParams(dp(14), dp(14)).apply { marginEnd = dp(6) }
-        }
-        val previewText = TextView(this).apply {
-            setTextAppearance(R.style.TextAppearance_MyDns_Caption)
-            text = "Schemes: https://, tls://, quic://, h3:// or host"
-            setTextColor(muted)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        previewRow.addView(previewIcon)
-        previewRow.addView(previewText)
-
-        lateinit var saveBtn: Button
-        fun setSaveEnabled(enabled: Boolean) {
-            saveBtn.isEnabled = enabled
-            if (enabled) {
-                saveBtn.setTextColor(bg)
-                saveBtn.background = rippleBox(accent, null, 0, 12, Color.argb(64, 11, 15, 14))
-            } else {
-                saveBtn.setTextColor(Color.argb(255, 118, 144, 135))
-                saveBtn.background = roundedBox(Color.argb(255, 24, 34, 30), border, 1, 12)
-            }
-        }
-
-        fun evaluateInput(raw: String): UpstreamItem? {
-            updateSchemeHighlight(raw)
-            val trimmed = raw.trim()
-            if (trimmed.isEmpty()) {
-                previewIcon.visibility = View.GONE
-                previewText.text = "Schemes: https://, tls://, quic://, h3:// or host"
-                previewText.setTextColor(muted)
-                setSaveEnabled(false)
-                return null
-            }
-            val res = MyDnsService.nativeParseDns(trimmed)
-            if (res.startsWith("ERR|")) {
-                previewIcon.setImageDrawable(tintedIcon(R.drawable.ic_circle_x, errorCol))
-                previewIcon.visibility = View.VISIBLE
-                previewText.text = res.removePrefix("ERR|")
-                previewText.setTextColor(errorCol)
-                setSaveEnabled(false)
-                return null
-            }
-            val p = res.split('|')
-            if (p.size < 8) {
-                setSaveEnabled(false)
-                return null
-            }
-            val candidate = UpstreamItem(
-                proto = p[1],
-                host = p[2],
-                port = p[3].toIntOrNull() ?: 443,
-                path = p[4],
-                sni = p[5],
-                canonical = p[6],
-            )
-            val isDup = items.any {
-                it.proto == candidate.proto &&
-                    it.host == candidate.host &&
-                    it.port == candidate.port &&
-                    it.sni.equals(candidate.sni, ignoreCase = true) &&
-                    (!(candidate.proto == "DOH" || candidate.proto == "DOH3") || it.path == candidate.path)
-            }
-            if (isDup) {
-                previewIcon.setImageDrawable(tintedIcon(R.drawable.ic_circle_x, errorCol))
-                previewIcon.visibility = View.VISIBLE
-                previewText.text = "Already configured (duplicate)"
-                previewText.setTextColor(errorCol)
-                setSaveEnabled(false)
-                return null
-            }
-            val summary = if (candidate.proto == "DOH" || candidate.proto == "DOH3") {
-                "${candidate.proto} · ${candidate.port} · ${candidate.path} · SNI ${candidate.sni}"
-            } else {
-                "${candidate.proto} · ${candidate.port} · SNI ${candidate.sni}"
-            }
-            val warnings = p[7]
-            previewIcon.setImageDrawable(tintedIcon(R.drawable.ic_circle_check, accent))
-            previewIcon.visibility = View.VISIBLE
-            previewText.text = if (warnings.isNotEmpty()) "$summary  ($warnings)" else summary
-            previewText.setTextColor(accent)
-            setSaveEnabled(true)
-            return candidate
-        }
-
-        val btnRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.END
-        }
-        val cancelBtn = Button(this).apply {
-            text = "Cancel"
-            setTextAppearance(R.style.TextAppearance_MyDns_ButtonPrimary)
-            setTextColor(muted)
-            background = rippleBox(Color.TRANSPARENT, border, 1, 12)
-            isAllCaps = false
-            minHeight = dp(48)
-            setPadding(dp(18), 0, dp(18), 0)
-            setOnClickListener { dialog.dismiss() }
-        }
-        saveBtn = Button(this).apply {
-            text = "Save Upstream"
-            setTextAppearance(R.style.TextAppearance_MyDns_ButtonPrimary)
-            isAllCaps = false
-            minHeight = dp(48)
-            setPadding(dp(18), 0, dp(18), 0)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { marginStart = dp(10) }
-        }
-        setSaveEnabled(false)
-
-        fun trySave() {
-            val candidate = evaluateInput(input.text.toString()) ?: return
-            val next = items.toMutableList().apply { add(candidate) }
-            val nextSelected = if (items.isEmpty()) 0 else selectedIndex
-            if (persistSelection(next, nextSelected)) {
-                Toast.makeText(this, "Added ${candidate.host}:${candidate.port}", Toast.LENGTH_SHORT).show()
-                dialog.dismiss()
-            }
-        }
-        saveBtn.setOnClickListener { trySave() }
-
-        input.addTextChangedListener(object : TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
-            override fun afterTextChanged(s: Editable?) {
-                evaluateInput(s?.toString().orEmpty())
-            }
-        })
-
-        input.setOnEditorActionListener { _, actionId, _ ->
-            if (actionId == EditorInfo.IME_ACTION_DONE) {
-                trySave()
-                true
-            } else {
-                false
-            }
-        }
-
-        btnRow.addView(cancelBtn)
-        btnRow.addView(saveBtn)
-
-        card.addView(header)
-        card.addView(chipsScroll)
-        card.addView(input)
-        card.addView(previewRow)
-        card.addView(btnRow)
-
-        dialog.setContentView(card)
-        dialog.window?.setLayout(modalWidthPx(), ViewGroup.LayoutParams.WRAP_CONTENT)
-        dialog.setOnShowListener { input.requestFocus() }
-        dialog.show()
-    }
-
-    // --- Modal: Diagnostics Log ---
-    private fun showLogsDialog() {
-        val panelFill = Color.argb(255, 21, 29, 26)
-        val inputBg = color(R.color.mydns_input_bg)
-        val border = color(R.color.mydns_panel_border)
-        val modalBorder = Color.argb(255, 44, 64, 56)
-        val accent = color(R.color.mydns_accent)
-        val muted = color(R.color.mydns_muted)
-        val textCol = color(R.color.mydns_text)
-
-        val dialog = Dialog(this)
-        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
-        dialog.window?.apply {
-            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
-            setDimAmount(0.76f)
-        }
-
-        val card = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            clipChildren = false
-            clipToPadding = false
-            elevation = dp(16).toFloat()
-            background = roundedBox(panelFill, modalBorder, 1, 18)
-            setPadding(dp(20), dp(16), dp(20), dp(20))
-        }
-        val header = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { bottomMargin = dp(12) }
-        }
-        val icon = ImageView(this).apply {
-            setImageDrawable(tintedIcon(R.drawable.ic_terminal, accent))
-            layoutParams = LinearLayout.LayoutParams(dp(18), dp(18)).apply { marginEnd = dp(8) }
-        }
-        val title = TextView(this).apply {
-            text = "Diagnostics Log"
-            setTextAppearance(R.style.TextAppearance_MyDns_Section)
-            textSize = 17f
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        val copyBtn = TextView(this).apply {
-            text = "Copy"
-            setTextAppearance(R.style.TextAppearance_MyDns_Status)
-            textSize = 12f
-            setTextColor(muted)
-            gravity = Gravity.CENTER
-            background = rippleBox(inputBg, border, 1, 999)
-            minimumHeight = dp(44)
-            setPadding(dp(14), dp(10), dp(14), dp(10))
-            isClickable = true
-            isFocusable = true
-            isEnabled = false
-            alpha = 0.45f
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { marginEnd = dp(2) }
-            setOnClickListener {
-                val txt = activeLogText?.text?.toString().orEmpty()
-                if (txt.isEmpty() || !isEnabled) return@setOnClickListener
-                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                cm.setPrimaryClip(ClipData.newPlainText("MyDns Diagnostics Log", txt))
-                Toast.makeText(this@MainActivity, "Copied diagnostics log", Toast.LENGTH_SHORT).show()
-            }
-        }
-        val closeBtn = ImageButton(this).apply {
-            setImageDrawable(tintedIcon(R.drawable.ic_close, muted))
-            background = rippleBox(Color.TRANSPARENT, null, 0, 999)
-            scaleType = ImageView.ScaleType.CENTER_INSIDE
-            setPadding(dp(20), dp(14), dp(8), dp(14))
-            layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
-            contentDescription = "Close"
-            setOnClickListener { dialog.dismiss() }
-        }
-        header.addView(icon)
-        header.addView(title)
-        header.addView(copyBtn)
-        header.addView(closeBtn)
-
-        val logHeight = minOf(dp(340), (resources.displayMetrics.heightPixels * 0.52).toInt())
-        val logScroll = ScrollView(this).apply {
-            background = roundedBox(inputBg, border, 1, 12)
-            isFillViewport = true
-            setPadding(dp(14), dp(12), dp(14), dp(12))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                logHeight,
-            )
-        }
-        val logText = TextView(this).apply {
-            setTextAppearance(R.style.TextAppearance_MyDns_MonoSmall)
-            setTextIsSelectable(true)
-        }
-        logScroll.addView(logText)
-
-        card.addView(header)
-        card.addView(logScroll)
-        dialog.setContentView(card)
-        dialog.window?.setLayout(modalWidthPx(), ViewGroup.LayoutParams.WRAP_CONTENT)
-        dialog.setOnDismissListener {
-            activeLogDialog = null
-            activeLogScroll = null
-            activeLogText = null
-            activeLogCopyBtn = null
-        }
-
-        acknowledgedErrorLogs = latestErrorSignature(MyDnsService.nativeLogs(), MyDnsService.nativeLastError())
-        logDot.visibility = View.GONE
-        activeLogDialog = dialog
-        activeLogScroll = logScroll
-        activeLogText = logText
-        activeLogCopyBtn = copyBtn
-        lastRenderedLogText = ""
-        renderLogsIntoModal(scrollToBottom = true)
-        dialog.show()
-    }
-
-    private fun confirmRemoveUpstream(index: Int) {
-        if (index !in items.indices || items.size <= 1) return
-        val item = items[index]
-        val bg = color(R.color.mydns_bg)
-        val panelFill = Color.argb(255, 21, 29, 26)
-        val border = color(R.color.mydns_panel_border)
-        val modalBorder = Color.argb(255, 44, 64, 56)
-        val errorCol = color(R.color.mydns_error)
-        val muted = color(R.color.mydns_muted)
-        val textCol = color(R.color.mydns_text)
-
-        val dialog = Dialog(this)
-        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
-        dialog.window?.apply {
-            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
-            setDimAmount(0.76f)
-        }
-
-        val card = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            elevation = dp(16).toFloat()
-            background = roundedBox(panelFill, modalBorder, 1, 18)
-            setPadding(dp(20), dp(18), dp(20), dp(18))
-        }
-        val title = TextView(this).apply {
-            text = "Remove DNS Server?"
-            setTextAppearance(R.style.TextAppearance_MyDns_Section)
-            textSize = 17f
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { bottomMargin = dp(8) }
-        }
-        val nextFallback = items.firstOrNull { it != item }
-        val bodyMsg = buildString {
-            append("${item.proto} · ${item.host}:${item.port}")
-            if (index == selectedIndex && nextFallback != null) {
-                append("\n\nActive selection will switch to ${nextFallback.host}:${nextFallback.port}.")
-            }
-        }
-        val msg = TextView(this).apply {
-            text = bodyMsg
-            setTextAppearance(R.style.TextAppearance_MyDns_Muted)
-            setTextColor(muted)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { bottomMargin = dp(18) }
-        }
-        val btnRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.END
-        }
-        val cancelBtn = Button(this).apply {
-            text = "Cancel"
-            setTextAppearance(R.style.TextAppearance_MyDns_ButtonPrimary)
-            setTextColor(textCol)
-            background = rippleBox(Color.TRANSPARENT, border, 1, 12)
-            isAllCaps = false
-            minHeight = dp(48)
-            setPadding(dp(18), 0, dp(18), 0)
-            setOnClickListener { dialog.dismiss() }
-        }
-        val confirmBtn = Button(this).apply {
-            text = "Remove"
-            setTextAppearance(R.style.TextAppearance_MyDns_ButtonPrimary)
-            setTextColor(bg)
-            background = rippleBox(errorCol, null, 0, 12, Color.argb(64, 11, 15, 14))
-            isAllCaps = false
-            minHeight = dp(48)
-            setPadding(dp(18), 0, dp(18), 0)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { marginStart = dp(10) }
-            setOnClickListener {
-                dialog.dismiss()
-                removeUpstream(index)
-            }
-        }
-        btnRow.addView(cancelBtn)
-        btnRow.addView(confirmBtn)
-        card.addView(title)
-        card.addView(msg)
-        card.addView(btnRow)
-        dialog.setContentView(card)
-        dialog.window?.setLayout(modalWidthPx(400), ViewGroup.LayoutParams.WRAP_CONTENT)
-        dialog.show()
-    }
-
-    private fun selectUpstream(index: Int) {
+    internal fun selectUpstream(index: Int) {
         if (index !in items.indices || index == selectedIndex) return
         persistSelection(items.toList(), index)
     }
 
-    private fun removeUpstream(index: Int) {
+    internal fun removeUpstream(index: Int) {
         if (index !in items.indices || items.size <= 1) return
         val next = items.toMutableList()
         next.removeAt(index)
@@ -1210,7 +604,7 @@ class MainActivity : Activity() {
         persistSelection(next, nextSelected)
     }
 
-    private fun persistSelection(next: List<UpstreamItem>, nextSelected: Int): Boolean {
+    internal fun persistSelection(next: List<UpstreamItem>, nextSelected: Int): Boolean {
         val oldActiveCanonical = items.getOrNull(selectedIndex)?.canonical
         val payload = next.joinToString("\n") { it.canonical }
         val res = MyDnsService.nativeSaveDnsSelection(
@@ -1237,7 +631,7 @@ class MainActivity : Activity() {
         return true
     }
 
-    private fun parseStats(raw: String): List<StatItem> {
+    internal fun parseStats(raw: String): List<StatItem> {
         if (raw.isBlank()) return emptyList()
         return raw.lineSequence().mapNotNull { line ->
             val p = line.split('|')
@@ -1253,7 +647,7 @@ class MainActivity : Activity() {
         }.toList()
     }
 
-    private fun refreshTelemetry(): String {
+    internal fun refreshTelemetry(): String {
         val state = MyDnsService.nativeState()
         val stats = if (state == "RUNNING") parseStats(MyDnsService.nativeStats()) else emptyList()
         val lastErr = MyDnsService.nativeLastError()
@@ -1357,7 +751,7 @@ class MainActivity : Activity() {
                 }
                 else -> {
                     heroCard.background = roundedBox(panel, border, 1, 18)
-                    heroBadgeBg.background = roundedBox(Color.argb(255, 24, 33, 30), border, 1, 999)
+                    heroBadgeBg.background = roundedBox(subtleSurfaceColor(), border, 1, 999)
                     heroBadgeIcon.setImageDrawable(
                         tintedIcon(R.drawable.ic_shield_off, Color.argb(255, 166, 186, 179)),
                     )
@@ -1474,7 +868,7 @@ class MainActivity : Activity() {
                 setPadding(dp(12), dp(4), dp(2), dp(4))
                 background = if (isSelected) {
                     // Borderless tonal fill avoids nested box-in-box clutter.
-                    rippleBox(Color.argb(255, 22, 42, 35), null, 0, 12)
+                    rippleBox(selectedRowBgColor(), null, 0, 12)
                 } else {
                     rippleBox(Color.TRANSPARENT, null, 0, 12)
                 }
@@ -1532,7 +926,7 @@ class MainActivity : Activity() {
                     background = alphaBox(accent, 26, 85, 6)
                 } else {
                     setTextColor(muted)
-                    background = roundedBox(Color.argb(255, 24, 33, 30), dividerCol, 1, 6)
+                    background = roundedBox(subtleSurfaceColor(), dividerCol, 1, 6)
                 }
                 setPadding(dp(7), dp(2), dp(7), dp(2))
             }
@@ -1639,110 +1033,12 @@ class MainActivity : Activity() {
                 canRemove,
                 if (canRemove) "Remove ${item.host}:${item.port}" else "At least one DNS server is required",
             ) {
-                confirmRemoveUpstream(idx)
+                showRemoveUpstreamDialog(idx)
             }
             row.addView(textColumn)
             row.addView(delBtn)
             upstreamListContainer.addView(row)
         }
-    }
-
-    private fun rowIconBtn(
-        iconRes: Int,
-        tint: Int,
-        enabled: Boolean,
-        desc: String,
-        onClick: () -> Unit,
-    ): ImageButton = ImageButton(this).apply {
-        setImageDrawable(tintedIcon(iconRes, tint))
-        background = if (enabled) rippleBox(Color.TRANSPARENT, null, 0, 999) else ColorDrawable(Color.TRANSPARENT)
-        scaleType = ImageView.ScaleType.CENTER_INSIDE
-        isEnabled = enabled
-        alpha = if (enabled) 1f else 0.28f
-        contentDescription = desc
-        setPadding(dp(14), dp(14), dp(14), dp(14))
-        layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
-        setOnClickListener { onClick() }
-    }
-
-    private fun latestErrorSignature(raw: String, lastErr: String): String {
-        val errLines = raw.lineSequence()
-            .filter {
-                val l = it.lowercase()
-                "failed" in l || "error" in l
-            }
-            .toList()
-            .takeLast(5)
-            .joinToString("\n")
-        return "$lastErr|$errLines"
-    }
-
-    private fun renderLogsIntoModal(scrollToBottom: Boolean = false) {
-        val raw = MyDnsService.nativeLogs()
-        val lastErr = MyDnsService.lastStartupFailure ?: MyDnsService.nativeLastError()
-        val sig = latestErrorSignature(raw, lastErr)
-        val hasError = raw.lineSequence().any {
-            val l = it.lowercase()
-            "failed" in l || "error" in l
-        } || lastErr.isNotEmpty()
-        val dialogOpen = activeLogDialog?.isShowing == true
-        if (dialogOpen) {
-            acknowledgedErrorLogs = sig
-            logDot.visibility = View.GONE
-        } else {
-            logDot.visibility = if (hasError && sig != acknowledgedErrorLogs) View.VISIBLE else View.GONE
-        }
-
-        val logText = activeLogText ?: return
-        if (raw == lastRenderedLogText && logText.text.isNotEmpty()) {
-            if (scrollToBottom) {
-                activeLogScroll?.post { activeLogScroll?.fullScroll(View.FOCUS_DOWN) }
-            }
-            return
-        }
-        lastRenderedLogText = raw
-
-        val lines = raw.lineSequence().filter { it.isNotBlank() }.toList().takeLast(60)
-        if (lines.isEmpty()) {
-            activeLogCopyBtn?.apply {
-                isEnabled = false
-                alpha = 0.42f
-                setTextColor(color(R.color.mydns_muted))
-            }
-            logText.gravity = Gravity.CENTER
-            logText.text = "No events yet.\nTap Start Protection to connect."
-            logText.setTextColor(color(R.color.mydns_muted))
-            return
-        }
-        activeLogCopyBtn?.apply {
-            isEnabled = true
-            alpha = 1f
-            setTextColor(color(R.color.mydns_text))
-        }
-        logText.gravity = Gravity.TOP or Gravity.START
-
-        val accent = color(R.color.mydns_accent)
-        val warn = color(R.color.mydns_warn)
-        val error = color(R.color.mydns_error)
-        val textCol = color(R.color.mydns_text)
-
-        val builder = SpannableStringBuilder()
-        lines.forEachIndexed { idx, line ->
-            val start = builder.length
-            builder.append(line)
-            val end = builder.length
-            val lower = line.lowercase()
-            val c = when {
-                "failed" in lower || "error" in lower -> error
-                "cooldown" in lower || "unresolved" in lower || "keepalive" in lower || "timeout" in lower -> warn
-                "negotiated tls:" in lower || "listening" in lower -> accent
-                else -> textCol
-            }
-            builder.setSpan(ForegroundColorSpan(c), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-            if (idx + 1 < lines.size) builder.append('\n')
-        }
-        logText.text = builder
-        activeLogScroll?.post { activeLogScroll?.fullScroll(View.FOCUS_DOWN) }
     }
 
     companion object {
@@ -1755,12 +1051,16 @@ protocol = "doh"
 host = "1.1.1.1"
 sni = "cloudflare-dns.com"
 port = 443
+path = "/dns-query"
 
 [[upstreams]]
 protocol = "dot"
 host = "8.8.8.8"
 sni = "dns.google"
 port = 853
+
+[keepalive]
+interval_secs = 30
 
 [server]
 bind = "127.0.0.1:53"

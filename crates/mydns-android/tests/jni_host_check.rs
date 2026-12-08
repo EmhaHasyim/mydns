@@ -63,11 +63,14 @@ fn android_config_rewrites_privileged_port_and_applies_dns_list() {
     assert_eq!(cfg.upstreams.len(), 1);
     assert_eq!(cfg.upstreams[0].port, 853);
 
-    let eff = mydns_android::jni_effective_upstreams(config.to_str().unwrap());
+    let eff = mydns_android::jni_dns_profiles(config.to_str().unwrap());
     assert!(
-        eff.starts_with("OK\nDOT|127.0.0.1|853|/dns-query|localhost|tls://127.0.0.1:853?sni=localhost"),
-        "unexpected effective upstreams: {eff:?}"
+        eff.starts_with(
+            "OK\n0\nDOT|127.0.0.1|853|/dns-query|localhost|tls://127.0.0.1:853?sni=localhost"
+        ),
+        "unexpected profiles output: {eff:?}"
     );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -76,18 +79,24 @@ fn jni_start_bad_config_records_last_error_and_stops_cleanly() {
     assert!(!mydns_android::jni_start("/nonexistent/mydns/config.toml"));
     assert_eq!(mydns_android::jni_state(), "STOPPED");
     let err = mydns_android::jni_last_error();
-    assert!(err.contains("config:"), "expected config error, got {err:?}");
+    assert!(
+        err.contains("config:"),
+        "expected config error, got {err:?}"
+    );
 }
 
 #[test]
-fn jni_parse_and_save_dns_list_validate_and_deduplicate() {
+fn jni_parse_and_save_dns_selection_validate_and_deduplicate() {
     let ok = mydns_android::jni_parse_dns("quic://doh.tiar.app");
     assert_eq!(
         ok,
         "OK|DOQ|doh.tiar.app|784|/dns-query|doh.tiar.app|quic://doh.tiar.app:784|"
     );
     let err = mydns_android::jni_parse_dns("1.1.1.1");
-    assert!(err.starts_with("ERR|") && err.contains("sni"), "got {err:?}");
+    assert!(
+        err.starts_with("ERR|") && err.contains("sni"),
+        "got {err:?}"
+    );
 
     let dir = std::env::temp_dir().join("mydns-android-save-list");
     std::fs::create_dir_all(&dir).unwrap();
@@ -98,22 +107,26 @@ fn jni_parse_and_save_dns_list_validate_and_deduplicate() {
     )
     .unwrap();
 
-    let dup = mydns_android::jni_save_dns_list(
+    let dup = mydns_android::jni_save_dns_selection(
         config.to_str().unwrap(),
         "doh.tiar.app\nhttps://doh.tiar.app:443/dns-query\n",
+        0,
     );
     assert!(dup.starts_with("ERR|line 2: duplicate"), "got {dup:?}");
 
-    let saved = mydns_android::jni_save_dns_list(
+    let saved = mydns_android::jni_save_dns_selection(
         config.to_str().unwrap(),
         "quic://doh.tiar.app\ntls://8.8.8.8?sni=dns.google\n",
+        1,
     );
-    assert_eq!(saved, "OK|2");
-    let written = std::fs::read_to_string(dir.join("mydns-dns.txt")).unwrap();
+    assert_eq!(saved, "OK|2|1");
+    let profiles = std::fs::read_to_string(dir.join("mydns-profiles.txt")).unwrap();
     assert_eq!(
-        written,
+        profiles,
         "quic://doh.tiar.app:784\ntls://8.8.8.8:853?sni=dns.google\n"
     );
+    let active = std::fs::read_to_string(dir.join("mydns-dns.txt")).unwrap();
+    assert_eq!(active, "tls://8.8.8.8:853?sni=dns.google\n");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -152,7 +165,11 @@ fn jni_single_selection_keeps_profiles_without_fallback() {
         "tls://8.8.8.8:853?sni=dns.google\n"
     );
     let cfg = mydns_android::effective_config(&config).unwrap();
-    assert_eq!(cfg.upstreams.len(), 1, "active core config must have no fallback");
+    assert_eq!(
+        cfg.upstreams.len(),
+        1,
+        "active core config must have no fallback"
+    );
     assert_eq!(cfg.upstreams[0].host, "8.8.8.8");
 
     let reloaded = mydns_android::jni_dns_profiles(config.to_str().unwrap());

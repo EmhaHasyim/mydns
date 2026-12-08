@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- MyDns design tokens — dark only. Same values drive the Windows
-     TUI (crates/mydns-windows/src/tui.rs theme module). -->
+     TUI (crates/mydns-windows/src/tui/theme.rs). -->
 <resources>
     <color name="mydns_bg">#0B0F0E</color>
     <color name="mydns_panel">#121815</color>

@@ -95,7 +95,7 @@ Visual and structural design specification for **MyDns**, unifying the Windows `
 **Precision dark-teal network utility.** MyDns renders as a calm, high-contrast security instrument inspired by Tailscale and Mullvad: obsidian-pine surfaces, restrained tonal layering, crisp phosphor-teal status telemetry when active, and zero wireframe box-in-box clutter.
 
 - **Dark-only by contract**: Neither platform exposes a light theme or theme toggle.
-  - **Windows TUI** paints the full terminal frame with `bg` (`#0B0F0E`) on every draw pass (`crates/mydns-windows/src/tui.rs`) and frames panels with `BorderType::Rounded`.
+  - **Windows TUI** paints the full terminal frame with `bg` (`#0B0F0E`) on every draw pass (`crates/mydns-windows/src/tui/render.rs`) and frames panels with `BorderType::Rounded`.
   - **Android** anchors `Theme.MyDns` (`android/app/src/main/res/values/themes.xml`) directly to `Theme.Material.NoActionBar` with explicit `android:windowBackground`, `android:statusBarColor`, and `android:navigationBarColor` set to `@color/mydns_bg`, plus `WindowInsets` top/bottom padding.
 - **Resting vs. Error Separation**: Disconnected states (`○ OFF`) use calm neutral slate (`#8AA39A`), reserving coral red (`#F26D6D`) strictly for startup failures, unresolved hosts, and failed queries.
 
@@ -106,7 +106,7 @@ Visual and structural design specification for **MyDns**, unifying the Windows `
 ### Brand Emblem
 The **MyDns** brand mark pairs a chamfered protective shield (`#121815` fill, `#32D6A5` border) with an internal 3-node quantum routing triad (`#E8F0EC` outer nodes, `#32D6A5` links and central pulse core):
 - **Android In-App Wordmark**: `res/drawable/ic_mydns_logo.xml` (`24dp` VectorDrawable rendered at `30dp` beside `"MyDns"`).
-- **Android Adaptive Launcher Icon**: `res/mipmap-anydpi-v26/ic_launcher{,_round}.xml` referencing `ic_launcher_background.xml` (`#0B0F0E` concentric rings) and `ic_launcher_foreground.xml` (emblem centered inside the `66dp` safe zone).
+- **Android Adaptive Launcher Icon**: `res/mipmap-anydpi/ic_launcher{,_round}.xml` referencing `ic_launcher_background.xml` (`#0B0F0E` concentric rings) and `ic_launcher_foreground.xml` (emblem centered inside the `66dp` safe zone).
 - **Android Notification Status Icon**: `res/drawable/ic_stat_mydns.xml` (`24dp` monochrome silhouette matching the shield + triad).
 - **Windows Executable Icon**: `crates/mydns-windows/res/mydns.ico` (7-size RGBA `.ico`: `16, 24, 32, 48, 64, 128, 256` px), compiled natively via `crates/mydns-windows/build.rs` and `rc.exe` with zero Cargo dependencies.
 
@@ -167,7 +167,7 @@ Both platforms bind to the exact same 10 semantic tokens. Every foreground/backg
    - **Add Upstream Dialog**: Mono scheme chips (`https://`, `tls://`, `quic://`, `h3://`, `6dp` corners, `44dp` min height, active-scheme highlight), auto-focused URI `EditText` (`minHeight 48dp`, crisp unclipped hint), live `nativeParseDns` preview, `Cancel`, and state-gated `Save Upstream` (`12dp` radius, disabled until valid).
    - **Diagnostics Log Dialog**: `ic_terminal` header + `"Copy"` pill, responsive scrollable `JetBrains Mono` stream (`last 60` lines, selectable text, auto-scrolled to bottom, centered empty state).
 
-### Windows TUI 5-Band Layout (`tui.rs`)
+### Windows TUI 5-Band Layout (`crates/mydns-windows/src/tui/`)
 1. **Header (`Length(2)`)**: Line 1 (` ◈ MyDns   PQC-ONLY   <○ OFF | ◐ STARTING | ● PROTECTED | ✗ FAILED>`); Line 2 (`bind · ready/iface` + `✓ ok  ✗ fail  ⚿ <pq_group>` or startup error summary / `[S]` prompt).
 2. **Upstreams (`BorderType::Rounded`, height adaptive to terminal)**: Aligned tabular columns with `"—"` SNI placeholder parity and `…` truncation (no column clipping across breakpoints).
 3. **Add DNS (`BorderType::Rounded`, conditional `Length(5)`)**: Horizontally scrolled `> <input> ↵` with exact cursor positioning + live `parse_dns_url` preview (`broken-list` guarded).
@@ -194,8 +194,8 @@ Both platforms bind to the exact same 10 semantic tokens. Every foreground/backg
 
 | Layer | Windows Source | Android Source |
 |---|---|---|
-| Brand Logo & App Icon | `crates/mydns-windows/res/{mydns.ico,mydns.rc}` + `build.rs` | `res/drawable/{ic_mydns_logo,ic_launcher_foreground,ic_launcher_background,ic_stat_mydns}.xml` + `res/mipmap-anydpi-v26/` |
+| Brand Logo & App Icon | `crates/mydns-windows/res/{mydns.ico,mydns.rc}` + `build.rs` | `res/drawable/{ic_mydns_logo,ic_launcher_foreground,ic_launcher_background,ic_stat_mydns}.xml` + `res/mipmap-anydpi/` |
 | Lucide Icon Pack | Unicode geometric tokens (`◈`, `⚿`, `✓`, `✗`) | `res/drawable/ic_{power,shield_check,shield_off,key_round,plus,trash,check,terminal,server,circle_check,alert_triangle,circle_x,close}.xml` |
-| Color & Theme Tokens | `crates/mydns-windows/src/tui.rs` (`mod theme`) | `res/values/{colors,themes}.xml` |
-| Layout & Modals | `crates/mydns-windows/src/tui.rs` (`draw`, `run`) | `java/com/mydns/MainActivity.kt` + `AndroidManifest.xml` |
+| Color & Theme Tokens | `crates/mydns-windows/src/tui/theme.rs` | `res/values/{colors,themes}.xml` |
+| Layout & Modals | `crates/mydns-windows/src/tui/{mod,render,rows,input}.rs` | `java/com/mydns/{MainActivity,AddUpstreamDialog,RemoveUpstreamDialog,LogsDialog,UiHelpers}.kt` + `AndroidManifest.xml` |
 | Service, Core & JNI | `crates/mydns-core/src/{pool,upstream/mod}.rs` | `java/com/mydns/MyDnsService.kt` + `crates/mydns-android/src/lib.rs` |

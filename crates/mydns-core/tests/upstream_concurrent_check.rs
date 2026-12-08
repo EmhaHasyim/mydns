@@ -23,22 +23,6 @@ use tokio::net::TcpListener;
 const SERVER_DELAY: Duration = Duration::from_millis(250);
 const PARALLEL: usize = 8;
 
-fn wire_query(id: u16) -> Vec<u8> {
-    let mut p = vec![(id >> 8) as u8, id as u8, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
-    p.extend([7, b'e', b'x', b'a', b'm', b'p', b'l', b'e']);
-    p.extend([3, b'c', b'o', b'm']);
-    p.push(0);
-    p.extend([0, 1, 0, 1]);
-    p
-}
-
-fn wire_response(query: &[u8]) -> Vec<u8> {
-    let mut r = query.to_vec();
-    r[2] |= 0x80;
-    r[3] = 0x80;
-    r
-}
-
 fn id_of(resp: &[u8]) -> u16 {
     u16::from_be_bytes([resp[0], resp[1]])
 }
@@ -73,7 +57,7 @@ async fn spawn_slow_dot() -> SocketAddr {
                         return;
                     }
                     tokio::time::sleep(SERVER_DELAY).await;
-                    let resp = wire_response(&buf);
+                    let resp = common::wire_response(&buf);
                     let lb = (resp.len() as u16).to_be_bytes();
                     if tls.write_all(&lb).await.is_err() || tls.write_all(&resp).await.is_err() {
                         return;
@@ -136,7 +120,8 @@ async fn spawn_slow_doh() -> SocketAddr {
                             Ok(s) => s,
                             Err(_) => return,
                         };
-                        let _ = send.send_data(bytes::Bytes::from(wire_response(&buf)), true);
+                        let _ =
+                            send.send_data(bytes::Bytes::from(common::wire_response(&buf)), true);
                     });
                 }
             });
@@ -146,15 +131,12 @@ async fn spawn_slow_doh() -> SocketAddr {
 }
 
 fn cfg(addr: SocketAddr, proto: mydns_core::upstream::Proto) -> mydns_core::upstream::UpstreamCfg {
-    mydns_core::upstream::UpstreamCfg {
-        protocol: proto,
-        host: "127.0.0.1".into(),
-        addr: std::sync::Arc::new(std::sync::Mutex::new(None)),
-        port: addr.port(),
-        path: "/dns-query".into(),
-        sni: "localhost".into(),
-        root_store: common::root_store_with_test_cert(),
-    }
+    common::upstream_cfg(
+        proto,
+        "127.0.0.1",
+        addr.port(),
+        common::root_store_with_test_cert(),
+    )
 }
 
 /// Run `n` parallel queries against `up`; assert every response echoes
@@ -168,10 +150,10 @@ async fn assert_parallel(up: Arc<dyn Upstream>, label: &str) {
         let up = up.clone();
         let id = 0x1000 + i as u16;
         handles.push(tokio::spawn(async move {
-            let q = wire_query(id);
+            let q = common::wire_query(id);
             let resp = up.query(&q).await.expect("parallel query");
             assert_eq!(id_of(&resp), id, "{label}: response ID mismatch");
-            assert_eq!(resp, wire_response(&q), "{label}: bytes mismatch");
+            assert_eq!(resp, common::wire_response(&q), "{label}: bytes mismatch");
         }));
     }
     // Serial floor = 8×250ms = 2.0s. Concurrent (even DoT pool of 4)

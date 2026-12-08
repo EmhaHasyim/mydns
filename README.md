@@ -3,14 +3,16 @@
 Local DNS forwarder: listens on `127.0.0.1:53` (UDP+TCP), validates every
 packet, and relays it — unchanged — to encrypted upstreams, strictly in
 config order. Supports DNS-over-TLS (DoT), DNS-over-HTTPS (DoH/DoH3), and
-DNS-over-QUIC (DoQ), preferring post-quantum key exchange (X25519MLKEM768)
-when the server offers it, with silent fallback to classical groups.
+DNS-over-QUIC (DoQ), with **post-quantum-only** key exchange
+(X25519MLKEM768 and SECP256R1MLKEM768, via aws-lc-rs). There is no
+classical fallback: an upstream that only offers classical groups fails
+the TLS handshake instead of silently downgrading.
 
-PQ negotiation is reported honestly: DoT/DoH log the negotiated group
-(`mydns: upstream … negotiated tls:X25519MLKEM768`) to stderr after each
-successful handshake. QUIC (DoQ/DoH3) still offers the PQ group in its
-ClientHello, but quinn does not expose the negotiated group, so MyDns
-makes no claim there — the absence is documented, not hidden.
+PQ negotiation is reported honestly: DoT, DoH, DoQ, and DoH3 log the
+negotiated key-exchange group (`mydns: upstream … negotiated
+tls:X25519MLKEM768`) after each successful handshake (via `rustls` and
+`quinn`'s `__rustls-post-quantum-test` handshake inspection) and surface
+it in both the Windows TUI and Android UI.
 
 By design (v1): no cache, no query racing, no load balancing. DoH/QUIC
 upstreams multiplex concurrent streams over one connection; DoT keeps
@@ -52,11 +54,13 @@ Open a **new** PowerShell/cmd window afterwards so the PATH change is seen.
    records the current DNS, points the interface at 127.0.0.1, and starts
    the core) and `S` again to stop (core shutdown, then DNS restored).
    Press `Q` to quit. Keys: `A` add a DNS upstream (type any format
-   below, live preview), `Del` remove the selected row, `↑`/`↓` select.
-   Upstream counters and the log tail update live. Examples you can
-   type or write in `mydns-dns.txt`: `quic://doh.tiar.app`,
-   `doh.tiar.app`, `dot.tiar.app`, `https://doh.tiar.app/dns-query`,
-   `tls://8.8.8.8?sni=dns.google` (IP literal needs `?sni=`).
+   below, live preview), `Del` twice to remove the selected row, `[/]` or
+   `Shift+↑`/`Shift+↓` reorder priority, `↑`/`↓` select, `PgUp`/`PgDn`/`End`
+   scroll logs, `Esc` dismiss header error. Upstream counters and the log
+   tail update live. Examples you can type or write in `mydns-dns.txt`:
+   `quic://doh.tiar.app`, `doh.tiar.app`, `dot.tiar.app`,
+   `https://doh.tiar.app/dns-query`, `tls://8.8.8.8?sni=dns.google`
+   (IP literal needs `?sni=`).
 
    Healing note: restore failure is a hard error (exit != 0), never a
    silent success. If you kill the process without `Q`, reset manually:
@@ -81,10 +85,11 @@ Changes while running apply at the next Start, never mid-flight.
 ## Develop
 
 ```powershell
-cargo fmt
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
+
+*(Note: format only Rust files you touch via `rustfmt <file>` — untouched files carry pre-existing `cargo fmt` drift; see `AGENTS.md`.)*
 
 Cut a release by tagging `v*` — `.github/workflows/release.yml` builds
 `mydns.exe` and attaches the zip:
@@ -96,7 +101,12 @@ git tag v0.3.0; git push origin v0.3.0
 ## Platform notes
 
 - **Windows**: needs Administrator at run time (PowerShell
-  `Set-DnsClientServerAddress`); installing does not.
-- **Android**: `VpnService` is declared but the TUN descriptor is never
-  read traffic-wise in v1 — core sockets go out the physical route. The
-  Android target is not compiled on host builds.
+  `Set-DnsClientServerAddress` on the default IPv4 route adapter);
+  installing does not.
+- **Android**: `VpnService` establishes a DNS-only TUN (`fd00::2/128`
+  interface, DNS advertised as `fd00::3/128`) and forwards IPv6
+  UDP/TCP packets for `fd00::3:53` to the core on `[::1]:15353`; all
+  other TUN traffic is dropped and core outbound sockets bypass the
+  TUN. Android uses a single selected upstream (`mydns-dns.txt`, with all
+  options stored in `mydns-profiles.txt` — no ordered fallback);
+  Windows failover across `[[upstreams]]` remains config-ordered.
