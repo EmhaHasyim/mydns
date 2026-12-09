@@ -403,27 +403,44 @@ fn production_root_store() -> Arc<rustls::RootCertStore> {
     // local test CA or a home resolver with a private CA). Appended after
     // the public roots; parse failures are loud, never silent.
     if let Ok(path) = std::env::var("MYDNS_EXTRA_ROOT") {
-        match std::fs::read(&path) {
-            Ok(pem) => {
-                let list = crate::pem::certs(&pem);
-                let mut added = 0;
-                if list.is_empty() {
-                    crate::log!("mydns: MYDNS_EXTRA_ROOT no certs parsed ({path})");
-                }
-                for c in list {
-                    // A bad cert must never panic the process
-                    // (Tahap 3): log and continue with the rest.
-                    if let Err(e) = store.add(c) {
-                        crate::log!("mydns: MYDNS_EXTRA_ROOT cert rejected ({path}): {e}");
-                        continue;
-                    }
-                    added += 1;
-                }
-                if added > 0 {
-                    crate::log!("mydns: MYDNS_EXTRA_ROOT added {added} root(s) from {path}");
-                }
+        // Operator file, but bound the read: a stray huge file must not
+        // be slurped whole into memory at startup.
+        const MAX_EXTRA_ROOT_BYTES: u64 = 16 * 1024 * 1024;
+        let pem = match std::fs::metadata(&path) {
+            Ok(m) if m.len() > MAX_EXTRA_ROOT_BYTES => {
+                crate::log!("mydns: MYDNS_EXTRA_ROOT too large ({} bytes): {path}", m.len());
+                Vec::new()
             }
-            Err(e) => crate::log!("mydns: MYDNS_EXTRA_ROOT unreadable ({path}): {e}"),
+            Ok(_) => match std::fs::read(&path) {
+                Ok(p) => p,
+                Err(e) => {
+                    crate::log!("mydns: MYDNS_EXTRA_ROOT unreadable ({path}): {e}");
+                    Vec::new()
+                }
+            },
+            Err(e) => {
+                crate::log!("mydns: MYDNS_EXTRA_ROOT unreadable ({path}): {e}");
+                Vec::new()
+            }
+        };
+        if !pem.is_empty() {
+            let list = crate::pem::certs(&pem);
+            let mut added = 0;
+            if list.is_empty() {
+                crate::log!("mydns: MYDNS_EXTRA_ROOT no certs parsed ({path})");
+            }
+            for c in list {
+                // A bad cert must never panic the process
+                // (Tahap 3): log and continue with the rest.
+                if let Err(e) = store.add(c) {
+                    crate::log!("mydns: MYDNS_EXTRA_ROOT cert rejected ({path}): {e}");
+                    continue;
+                }
+                added += 1;
+            }
+            if added > 0 {
+                crate::log!("mydns: MYDNS_EXTRA_ROOT added {added} root(s) from {path}");
+            }
         }
     }
     Arc::new(store)

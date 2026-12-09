@@ -1,5 +1,13 @@
 # MyDns v1 — Desain: DNS Terenkripsi Ringan (Windows + Android, Rust)
 
+> **SUPERSEDED (2026-12-09):** This spec is historical. Current behavior:
+> PQC-only strict TLS/QUIC (aws-lc-rs, X25519MLKEM768 + SECP256R1MLKEM768,
+> no classical fallback), blind wire relay (no cache/rewriting), Windows
+> DNS-only mode plus optional MASQUE/Wintun VPN mode, Android DNS-only TUN.
+> Authoritative sources: current source code, commits 8ada816/f75c5d3, and
+> AGENTS.md. Do not implement from this document.
+
+
 Tanggal: 2026-12-05. Status: DISETUJUI 2026-12-05 oleh pengguna (DNS-only, Kandidat A, PQ best-effort, platform §3).
 
 ## 1. Intent dan alasan

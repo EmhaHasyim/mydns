@@ -59,6 +59,10 @@ pub struct UiState {
     pub last_error: Option<String>,
     /// Set when Stop/Quit DNS restore failed; main exits nonzero after quit.
     pub final_restore_error: Option<String>,
+    /// VPN tunnel currently up (TUN + MASQUE).
+    pub vpn: bool,
+    /// `masque.conf` was found: Start will bring the VPN up too.
+    pub vpn_available: bool,
 }
 
 pub type SharedUi = Arc<Mutex<UiState>>;

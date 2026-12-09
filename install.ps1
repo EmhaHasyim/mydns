@@ -54,6 +54,12 @@ try {
 
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
     Copy-Item -Path $exe.FullName -Destination (Join-Path $InstallDir "mydns.exe") -Force
+    # Sibling files the exe needs at runtime: wintun.dll (VPN mode) and the
+    # example configs. Copy them when the release zip contains them.
+    foreach ($extra in @("wintun.dll", "masque.example.conf", "config.example.toml")) {
+        $found = Get-ChildItem -Path $staging -Recurse -Filter $extra | Select-Object -First 1
+        if ($found) { Copy-Item -Path $found.FullName -Destination (Join-Path $InstallDir $extra) -Force }
+    }
 }
 finally {
     Remove-Item -Path $staging -Recurse -Force -ErrorAction SilentlyContinue

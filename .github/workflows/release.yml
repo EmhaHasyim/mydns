@@ -24,6 +24,12 @@ jobs:
           New-Item -ItemType Directory -Path $dir -Force | Out-Null
           Copy-Item target/release/mydns.exe $dir/mydns.exe
           Copy-Item config.example.toml $dir/config.example.toml
+          Copy-Item crates/mydns-masque/masque.example.conf $dir/masque.example.conf
+          # VPN mode needs wintun.dll next to the exe; fetch the official
+          # signed build (https://www.wintun.net) instead of vendoring a blob.
+          Invoke-WebRequest -Uri https://www.wintun.net/builds/wintun-0.14.1.zip -OutFile wintun.zip -UseBasicParsing
+          Expand-Archive -Path wintun.zip -DestinationPath wintun-pkg -Force
+          Copy-Item wintun-pkg/wintun/bin/amd64/wintun.dll $dir/wintun.dll
           Compress-Archive -Path $dir -DestinationPath "$dir.zip" -Force
       - name: Upload to release
         uses: softprops/action-gh-release@v2

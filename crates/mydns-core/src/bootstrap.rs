@@ -73,9 +73,11 @@ fn ttl_expiry(ttl_secs: u32) -> Instant {
 
 /// Random bootstrap transaction ID (RFC 5452 anti-spoofing): per-query
 /// `SystemTime` nanos mixed with a process counter so two queries in
-/// the same nanosecond still differ. ponytail: not CSPRNG — the port
-/// is also ephemeral per query (own socket), and each candidate
-/// answer is validated; upgrade path: getrandom crate if the threat
+/// the same nanosecond still differ. ponytail: not CSPRNG (no new dep
+/// in core for 16 bits) — the ephemeral source port adds ~14 bits
+/// more, the socket is connected (only the fallback can answer), and
+/// every candidate answer is validated; upgrade path: getrandom crate
+/// (already transitive in the workspace lockfile) if the threat
 /// model ever grows teeth.
 fn random_id() -> u16 {
     static COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -141,7 +143,13 @@ async fn query_type(
     server: IpAddr,
     qtype: u16,
 ) -> Result<Option<(IpAddr, u32)>, BootError> {
-    let sock = UdpSocket::bind("0.0.0.0:0")
+    // Bind matching the fallback's family (an IPv6 fallback on an
+    // IPv4-only bind could never receive its answer).
+    let bind = match server {
+        IpAddr::V4(_) => "0.0.0.0:0",
+        IpAddr::V6(_) => "[::]:0",
+    };
+    let sock = UdpSocket::bind(bind)
         .await
         .map_err(|e| BootError::Io(e.to_string()))?;
     sock.connect(SocketAddr::new(server, 53))

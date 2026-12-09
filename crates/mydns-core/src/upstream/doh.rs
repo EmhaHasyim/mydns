@@ -82,10 +82,13 @@ impl DohUpstream {
                 let mut txt = Vec::new();
                 while let Some(chunk) = b.data().await {
                     if let Ok(c) = chunk {
-                        txt.extend_from_slice(&c);
-                        if txt.len() > 512 {
+                        // Check BEFORE extending: one huge h2 chunk must not
+                        // inflate the diagnostic buffer past the cap.
+                        if txt.len() + c.len() > 512 {
+                            txt.extend_from_slice(&c[..(512 - txt.len()).min(c.len())]);
                             break;
                         }
+                        txt.extend_from_slice(&c);
                     }
                 }
                 crate::log!(

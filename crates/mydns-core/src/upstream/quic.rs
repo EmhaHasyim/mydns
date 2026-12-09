@@ -157,23 +157,30 @@ impl DoqUpstream {
     }
 
     async fn do_query_on(conn: &quinn::Connection, wire: &[u8]) -> Result<Vec<u8>, UpError> {
-        let (mut send, mut recv) = conn
-            .open_bi()
-            .await
-            .map_err(|e| UpError::Io(format!("doq open_bi: {e}")))?;
-        send.write_all(wire)
-            .await
-            .map_err(|e| UpError::Io(format!("doq write: {e}")))?;
-        send.finish()
-            .map_err(|e| UpError::Io(format!("doq finish: {e}")))?;
-        let resp = timeout(DIAL_TIMEOUT, recv.read_to_end(MAX_RESPONSE_BODY))
-            .await
-            .map_err(|_| UpError::Io("doq read timeout".into()))?
-            .map_err(|e| UpError::Io(format!("doq read: {e}")))?;
-        if resp.is_empty() {
-            return Err(UpError::BadFrame("empty DoQ response".into()));
-        }
-        Ok(resp)
+        // Whole exchange under one timeout (like DoH): open/write/finish
+        // previously had no bound — a peer that stops reading hung the
+        // write until the pool's cooperative cancellation landed.
+        timeout(DIAL_TIMEOUT, async {
+            let (mut send, mut recv) = conn
+                .open_bi()
+                .await
+                .map_err(|e| UpError::Io(format!("doq open_bi: {e}")))?;
+            send.write_all(wire)
+                .await
+                .map_err(|e| UpError::Io(format!("doq write: {e}")))?;
+            send.finish()
+                .map_err(|e| UpError::Io(format!("doq finish: {e}")))?;
+            let resp = recv
+                .read_to_end(MAX_RESPONSE_BODY)
+                .await
+                .map_err(|e| UpError::Io(format!("doq read: {e}")))?;
+            if resp.is_empty() {
+                return Err(UpError::BadFrame("empty DoQ response".into()));
+            }
+            Ok(resp)
+        })
+        .await
+        .map_err(|_| UpError::Io("doq query timeout".into()))?
     }
 }
 

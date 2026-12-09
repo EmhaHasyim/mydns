@@ -122,16 +122,21 @@ pub fn udp_payload_size(query: &[u8]) -> usize {
 /// (see `udp_payload_size`): fits → returned unchanged; else rebuild
 /// as header + question (+ OPT if present) with TC=1 and zero answer
 /// sections — the legal truncated form (RFC 1035 §6.1) that makes the
-/// client retry over TCP. A response we cannot walk is returned
-/// unchanged: an oversized datagram beats a malformed one (pool-validated
-/// responses always walk, so this is only a defensive fallback).
+/// client retry over TCP. A response we cannot walk degrades to a
+/// bare TC header (ID preserved, QDCOUNT=0) instead of an oversized
+/// datagram the client announced it cannot receive.
 pub fn truncate_for_udp(response: &[u8], max: usize) -> Vec<u8> {
     if response.len() <= max || response.len() < HEADER {
         return response.to_vec();
     }
     let qd = u16::from_be_bytes([response[4], response[5]]) as usize;
     let Some(qend) = question_end(response, qd) else {
-        return response.to_vec();
+        let mut h = response[..HEADER].to_vec();
+        h[2] |= 0x02; // TC=1
+        h[4] = 0;
+        h[5] = 0; // QDCOUNT=0
+        h[6..12].copy_from_slice(&[0, 0, 0, 0, 0, 0]);
+        return h;
     };
     let mut out = response[..qend].to_vec();
     out[2] |= 0x02; // TC=1: retry over TCP for the full answer
@@ -230,7 +235,9 @@ fn skip(bytes: &[u8], off: usize, n: usize) -> Result<usize, WireError> {
 /// in-bounds, and the target chain must terminate without revisiting an
 /// offset. Label types 01/10 (top bits) are reserved and rejected.
 fn read_name(bytes: &[u8], mut off: usize) -> Result<usize, WireError> {
-    let mut visited: Vec<usize> = Vec::new();
+    // Bitmap instead of Vec::contains: visited targets are attacker-chosen
+    // offsets; a 64 KiB bitmap is O(1) per pointer and cannot go O(n^2).
+    let mut visited = vec![false; bytes.len().min(16384)];
     let mut end: Option<usize> = None;
     loop {
         if off >= bytes.len() {
@@ -247,10 +254,17 @@ fn read_name(bytes: &[u8], mut off: usize) -> Result<usize, WireError> {
                 if target >= off {
                     return Err(WireError::PointerLoop); // forward or self: loop-capable
                 }
-                if visited.contains(&target) {
+                // Loop guard: strictly-backward pointers already guarantee
+                // termination (targets strictly decrease), and the visited
+                // bitmap (sized to the packet, capped) additionally rejects
+                // any immediate revisit of the same target. Pointers beyond
+                // the bitmap cap are still bounded by the strict decrease.
+                if target < visited.len() && visited[target] {
                     return Err(WireError::PointerLoop);
                 }
-                visited.push(target);
+                if target < visited.len() {
+                    visited[target] = true;
+                }
                 if end.is_none() {
                     end = Some(off + 2);
                 }

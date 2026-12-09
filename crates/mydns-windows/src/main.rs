@@ -21,6 +21,7 @@ use mydns_core::CoreHandle;
 use mydns_windows::dns;
 use mydns_windows::plan::{plan_start, plan_stop, Step};
 use mydns_windows::tui::{lock_ui, push_log, Cmd, LogRing, SharedUi};
+use mydns_windows::tunnel::{self, TunnelHandle};
 
 use std::os::windows::ffi::OsStrExt;
 
@@ -196,6 +197,11 @@ fn main() -> ExitCode {
         let ring2 = ring.clone();
         mydns_core::set_log_sink(move |line| push_log(&ring2, stamped(line)));
     }
+    {
+        // MASQUE (tunnel) errors must reach the same log pane, not just stderr.
+        let ring2 = ring.clone();
+        mydns_masque::set_log_sink(move |line| push_log(&ring2, stamped(line)));
+    }
     if created_default {
         push_log(
             &ring,
@@ -240,6 +246,7 @@ fn main() -> ExitCode {
         // rows empty because the load FAILED (not because the list is empty) —
         // Add/Remove/Reorder refuse to persist (seeding would truncate).
         u.rows_broken = rows_broken;
+        u.vpn_available = mydns_windows::tunnel::is_enabled(Path::new(&config_path));
     }
     let (tx, rx) = mpsc::channel::<Cmd>();
     let core_thread = spawn_core_thread(config_path, rx, ui.clone(), ring.clone());
@@ -365,7 +372,8 @@ fn spawn_core_thread(
             .build()
             .expect("build tokio runtime");
         let mut core: Option<CoreHandle> = None;
-        let mut session: Option<(u32, Vec<String>)> = None; // (iface, old DNS)
+        let mut tunnel: Option<TunnelHandle> = None;
+        let mut session: Option<(u32, OldDns)> = None; // (iface, old DNS per family)
         let mut iface_cache: Option<u32> = None;
         let dns_path = mydns_core::config::dns_list_path(Path::new(&config_path));
 
@@ -379,7 +387,15 @@ fn spawn_core_thread(
                             u.last_error = None;
                         }
                         match start_sequence(&rt, &config_path, &ring, &mut iface_cache) {
-                            Ok((handle, iface, old_servers, started_rows)) => {
+                            Ok(started) => {
+                                let Started {
+                                    handle,
+                                    iface,
+                                    old_servers,
+                                    rows,
+                                    tunnel: new_tunnel,
+                                } = started;
+                                let vpn = new_tunnel.is_some();
                                 push_log(
                                     &ring,
                                     format!(
@@ -394,12 +410,14 @@ fn spawn_core_thread(
                                     u.pending_restart = false;
                                     u.last_error = None;
                                     u.iface = Some(iface);
-                                    u.rows = started_rows;
+                                    u.rows = rows;
                                     u.rows_broken = false;
                                     u.stats = handle.pool_stats();
                                     u.final_restore_error = None;
+                                    u.vpn = vpn;
                                 }
                                 session = Some((iface, old_servers));
+                                tunnel = new_tunnel;
                                 core = Some(handle);
                             }
                             Err(e) => {
@@ -469,13 +487,13 @@ fn spawn_core_thread(
                 }
                 Ok(Cmd::Stop) => {
                     if core.is_some() {
-                        stop_sequence(&rt, &mut core, &session, &ring, &ui);
+                        stop_sequence(&rt, &mut core, &mut tunnel, &session, &ring, &ui);
                         session = None;
                     }
                 }
                 Ok(Cmd::Quit) => {
                     if core.is_some() {
-                        stop_sequence(&rt, &mut core, &session, &ring, &ui);
+                        stop_sequence(&rt, &mut core, &mut tunnel, &session, &ring, &ui);
                     }
                     break;
                 }
@@ -484,10 +502,20 @@ fn spawn_core_thread(
                         let stats = h.pool_stats();
                         lock_ui(&ui).stats = stats;
                     }
+                    if tunnel.as_ref().map(TunnelHandle::is_lost).unwrap_or(false) {
+                        if let Some(t) = tunnel.take() {
+                            t.stop();
+                        }
+                        push_log(
+                            &ring,
+                            "mydns: TUN/pump stopped - VPN stopped, traffic now exits via the physical network (egress visible to ISP); DNS still running on the local core".into(),
+                        );
+                        lock_ui(&ui).vpn = false;
+                    }
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     if core.is_some() {
-                        stop_sequence(&rt, &mut core, &session, &ring, &ui);
+                        stop_sequence(&rt, &mut core, &mut tunnel, &session, &ring, &ui);
                     }
                     break;
                 }
@@ -496,15 +524,28 @@ fn spawn_core_thread(
     })
 }
 
+/// Old DNS servers per family recorded at Start: (IPv4, IPv6).
+type OldDns = (Vec<String>, Vec<String>);
+
+/// Result of one successful Start.
+struct Started {
+    handle: CoreHandle,
+    iface: u32,
+    old_servers: OldDns,
+    rows: Vec<UpstreamCfg>,
+    tunnel: Option<TunnelHandle>,
+}
+
 /// Ordered start, exactly the CLI plan: load config -> detect iface (lazily,
-/// cached) -> record DNS -> set DNS -> start core. SetDns failure propagates
-/// bare (nothing changed); StartCore failure rolls DNS back immediately.
+/// cached) -> record DNS -> set DNS -> start core -> (VPN) start tunnel.
+/// SetDns failure propagates bare (nothing changed); core or tunnel failure
+/// rolls DNS back immediately.
 fn start_sequence(
     rt: &tokio::runtime::Runtime,
     config_path: &str,
     ring: &LogRing,
     iface_cache: &mut Option<u32>,
-) -> Result<(CoreHandle, u32, Vec<String>, Vec<UpstreamCfg>), String> {
+) -> Result<Started, String> {
     let mut cfg =
         mydns_core::config::load(Path::new(config_path)).map_err(|e| format!("config: {e}"))?;
     let list_path = mydns_core::config::dns_list_path(Path::new(config_path));
@@ -517,6 +558,7 @@ fn start_sequence(
         );
         cfg.upstreams = file_rows;
     }
+    let bind_addr = cfg.bind_addr;
     let mut cfg = Some(cfg);
     let started_rows: Vec<_> = cfg
         .as_ref()
@@ -538,22 +580,40 @@ fn start_sequence(
         }
     };
 
-    let mut old_servers: Vec<String> = Vec::new();
+    let masque_conf = tunnel::masque_conf_path(Path::new(config_path));
+    let vpn = tunnel::is_enabled(Path::new(config_path));
+    if vpn {
+        push_log(
+            ring,
+            format!("mydns: VPN mode (masque config {})", masque_conf.display()),
+        );
+    }
+
+    let mut old_servers: OldDns = (Vec::new(), Vec::new());
     let mut handle: Option<CoreHandle> = None;
-    for step in plan_start(ifindex) {
+    let mut tunnel_handle: Option<TunnelHandle> = None;
+    for step in plan_start(ifindex, vpn) {
         match step {
             Step::RecordCurrentDns { iface_index } => {
-                old_servers = dns::current_dns_servers(iface_index)?;
-                push_log(ring, format!("mydns: current DNS: {old_servers:?}"));
+                old_servers.0 = dns::current_dns_servers(iface_index, "IPv4")?;
+                old_servers.1 = dns::current_dns_servers(iface_index, "IPv6")?;
+                push_log(
+                    ring,
+                    format!(
+                        "mydns: current DNS IPv4: {:?} IPv6: {:?}",
+                        old_servers.0, old_servers.1
+                    ),
+                );
             }
             Step::SetDns {
                 iface_index,
+                family,
                 server,
             } => {
-                dns::set_dns(iface_index, &server)?;
+                dns::set_dns(iface_index, family, &server)?;
                 push_log(
                     ring,
-                    format!("mydns: DNS -> {server} on interface {iface_index}"),
+                    format!("mydns: DNS {family} -> {server} on interface {iface_index}"),
                 );
             }
             Step::StartCore => {
@@ -561,56 +621,93 @@ fn start_sequence(
                 match rt.block_on(mydns_core::start(c)) {
                     Ok(h) => handle = Some(h),
                     Err(e) => {
-                        let restore = dns::restore_dns(ifindex, &old_servers)
-                            .map(|()| format!("DNS restored to {old_servers:?}"))
-                            .unwrap_or_else(|re| {
-                                format!(
-                                    "DNS RESTORE FAILED ({re}); reset manually: \
-                                     Set-DnsClientServerAddress -InterfaceIndex {ifindex} -ResetServerAddresses"
-                                )
-                            });
+                        let restore = restore_note(ifindex, &old_servers);
                         return Err(format!("start core: {e}; {restore}"));
                     }
                 }
             }
-            _ => unreachable!("plan_start only yields Record/Set/Start"),
+            Step::StartTunnel => {
+                let ring2 = ring.clone();
+                let log: std::sync::Arc<dyn Fn(String) + Send + Sync> =
+                    std::sync::Arc::new(move |line| push_log(&ring2, line));
+                match rt.block_on(tunnel::start(&masque_conf, bind_addr, log)) {
+                    Ok(t) => tunnel_handle = Some(t),
+                    Err(e) => {
+                        if let Some(h) = handle.take() {
+                            rt.block_on(h.shutdown());
+                        }
+                        let restore = restore_note(ifindex, &old_servers);
+                        return Err(format!("start tunnel: {e}; {restore}"));
+                    }
+                }
+            }
+            _ => unreachable!("plan_start only yields Record/Set/Start/StartTunnel"),
         }
     }
-    Ok((
-        handle.expect("StartCore ran"),
-        ifindex,
+    Ok(Started {
+        handle: handle.expect("StartCore ran"),
+        iface: ifindex,
         old_servers,
-        started_rows,
-    ))
+        rows: started_rows,
+        tunnel: tunnel_handle,
+    })
 }
 
-/// Ordered stop: core shutdown first, DNS restore ALWAYS (even if shutdown
-/// errored). Restore failure is logged loudly and recorded in UiState so main
-/// exits nonzero after quit.
+/// Human note for rollback: restored, or loud manual instructions.
+fn restore_note(ifindex: u32, old: &OldDns) -> String {
+    let (old4, old6) = old;
+    match (
+        dns::restore_dns(ifindex, "IPv4", old4),
+        dns::restore_dns(ifindex, "IPv6", old6),
+    ) {
+        (Ok(()), Ok(())) => format!("DNS restored (IPv4 {old4:?}, IPv6 {old6:?})"),
+        (r4, r6) => format!(
+            "DNS RESTORE FAILED (IPv4: {r4:?}; IPv6: {r6:?}); reset manually: \
+             Set-DnsClientServerAddress -InterfaceIndex {ifindex} -ResetServerAddresses"
+        ),
+    }
+}
+
+/// Ordered stop: core shutdown first, then the tunnel, DNS restore ALWAYS
+/// (even if shutdown errored). Restore failure is logged loudly and recorded
+/// in UiState so main exits nonzero after quit.
 fn stop_sequence(
     rt: &tokio::runtime::Runtime,
     core: &mut Option<CoreHandle>,
-    session: &Option<(u32, Vec<String>)>,
+    tunnel: &mut Option<TunnelHandle>,
+    session: &Option<(u32, OldDns)>,
     ring: &LogRing,
     ui: &SharedUi,
 ) {
     let mut restore_error: Option<String> = None;
-    if let Some((ifindex, old_servers)) = session {
-        for step in plan_stop(*ifindex, old_servers) {
+    if let Some((ifindex, (old4, old6))) = session {
+        for step in plan_stop(*ifindex, old4, old6, tunnel.is_some()) {
             match step {
                 Step::ShutdownCore => {
                     if let Some(h) = core.take() {
                         rt.block_on(h.shutdown());
                     }
                 }
+                Step::StopTunnel => {
+                    if let Some(t) = tunnel.take() {
+                        t.stop();
+                        push_log(ring, "mydns: VPN tunnel stopped".into());
+                    }
+                }
                 Step::RestoreDns {
                     iface_index,
+                    family,
                     servers,
-                } => match dns::restore_dns(iface_index, &servers) {
-                    Ok(()) => push_log(ring, format!("mydns: DNS restored: {servers:?}")),
-                    Err(e) => restore_error = Some(e),
+                } => match dns::restore_dns(iface_index, family, &servers) {
+                    Ok(()) => push_log(ring, format!("mydns: DNS {family} restored: {servers:?}")),
+                    Err(e) => {
+                        restore_error = Some(match &restore_error {
+                            Some(prev) => format!("{prev}; {family}: {e}"),
+                            None => format!("{family}: {e}"),
+                        })
+                    }
                 },
-                _ => unreachable!("plan_stop only yields Shutdown/Restore"),
+                _ => unreachable!("plan_stop only yields Shutdown/StopTunnel/Restore"),
             }
         }
     } else if let Some(h) = core.take() {
@@ -620,6 +717,7 @@ fn stop_sequence(
     {
         let mut u = lock_ui(ui);
         u.running = false;
+        u.vpn = false;
         u.stats.clear();
         if let Some(e) = &restore_error {
             let ifindex = session.as_ref().map(|(i, _)| *i).unwrap_or(0);

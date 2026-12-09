@@ -2,8 +2,13 @@
 //! This is the ONLY entry point for client queries. Trust boundary:
 //! query validated by dns_wire before it touches the pool; invalid →
 //! local SERVFAIL, upstream never sees it.
+//!
+//! When the configured bind is a loopback address (127.0.0.1 / ::1), a
+//! sibling listener on the OTHER loopback family is opened best-effort:
+//! Windows swaps both IPv4 and IPv6 DNS to localhost, and a client that
+//! asks ::1 must reach the core too. Failure is logged, never fatal.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,7 +30,6 @@ const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const TCP_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct LocalServer {
-    pool: Arc<Pool>,
     udp_addr: SocketAddr,
     tcp_addr: SocketAddr,
     tasks: Vec<tokio::task::JoinHandle<()>>,
@@ -39,19 +43,47 @@ impl LocalServer {
         // use :0; both get distinct ephemeral ports, fine for v1).
         let tcp = TcpListener::bind(udp_addr).await?;
         let tcp_addr = tcp.local_addr()?;
+        let permits = Arc::new(Semaphore::new(MAX_INFLIGHT));
+        let mut tasks = vec![
+            tokio::spawn(udp_loop(udp, pool.clone(), permits.clone())),
+            tokio::spawn(tcp_loop(tcp, pool.clone(), permits.clone())),
+        ];
+        // Sibling loopback family (see module docs): only when the
+        // primary bind is loopback, so a configured LAN bind keeps its
+        // single-family semantics.
+        if udp_addr.ip().is_loopback() {
+            let sibling: SocketAddr = match udp_addr.ip() {
+                IpAddr::V4(_) => {
+                    SocketAddr::new("::1".parse::<IpAddr>().expect("static"), udp_addr.port())
+                }
+                IpAddr::V6(_) => SocketAddr::new(
+                    "127.0.0.1".parse::<IpAddr>().expect("static"),
+                    udp_addr.port(),
+                ),
+            };
+            match UdpSocket::bind(sibling).await {
+                Ok(sudp) => {
+                    let saddr = sudp.local_addr().unwrap_or(sibling);
+                    crate::log!("mydns: sibling loopback listener {saddr}");
+                    tasks.push(tokio::spawn(udp_loop(sudp, pool.clone(), permits.clone())));
+                    match TcpListener::bind(saddr).await {
+                        Ok(stcp) => {
+                            tasks.push(tokio::spawn(tcp_loop(stcp, pool.clone(), permits.clone())))
+                        }
+                        Err(e) => {
+                            crate::log!("mydns: sibling loopback TCP {saddr} unavailable: {e}")
+                        }
+                    }
+                }
+                Err(e) => crate::log!(
+                    "mydns: sibling loopback {sibling} unavailable (continuing single-family): {e}"
+                ),
+            }
+        }
         Ok(LocalServer {
-            pool,
             udp_addr,
             tcp_addr,
-            tasks: Vec::new(),
-        })
-        .map(|mut s| {
-            let permits = Arc::new(Semaphore::new(MAX_INFLIGHT));
-            s.tasks
-                .push(tokio::spawn(udp_loop(udp, s.pool.clone(), permits.clone())));
-            s.tasks
-                .push(tokio::spawn(tcp_loop(tcp, s.pool.clone(), permits)));
-            s
+            tasks,
         })
     }
 
@@ -100,7 +132,14 @@ async fn udp_loop(sock: UdpSocket, pool: Arc<Pool>, permits: Arc<Semaphore>) {
     loop {
         let (n, peer) = match sock.recv_from(&mut buf).await {
             Ok(v) => v,
-            Err(_) => return,
+            Err(e) => {
+                // Transient socket errors (e.g. ICMP port-unreachable on
+                // Windows UDP) are routine — log and keep serving instead
+                // of silently killing the only DNS entry point.
+                crate::log!("mydns: local UDP recv error (continuing): {e}");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                continue;
+            }
         };
         // Bounded concurrency (Tahap 4): beyond MAX_INFLIGHT the packet
         // is dropped (udp semantics: the client retries) instead of
@@ -127,13 +166,26 @@ async fn tcp_loop(listener: TcpListener, pool: Arc<Pool>, permits: Arc<Semaphore
     loop {
         // Acquire permit BEFORE accepting so excess connections wait in the
         // OS listen backlog instead of spawning unbounded waiting tasks.
-        let permit = match permits.clone().acquire_owned().await {
+        let permit = match permits.clone().try_acquire_owned() {
             Ok(p) => p,
-            Err(_) => return, // semaphore closed (shutdown)
+            Err(_) => {
+                // Saturated (256 in flight): briefly back off and retry —
+                // the backlog holds the connection meanwhile.
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                continue;
+            }
         };
         let (stream, _) = match listener.accept().await {
             Ok(v) => v,
-            Err(_) => return,
+            Err(e) => {
+                // Release the pre-acquired permit via drop at loop end is
+                // impossible here (continue re-acquires); drop explicitly
+                // before retrying so permits cannot leak on error paths.
+                drop(permit);
+                crate::log!("mydns: local TCP accept error (continuing): {e}");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                continue;
+            }
         };
         let pool2 = pool.clone();
         tokio::spawn(async move {
@@ -160,9 +212,14 @@ async fn handle_tcp_conn(mut stream: TcpStream, pool: Arc<Pool>) {
         let mut out = Vec::with_capacity(2 + resp.len());
         out.extend_from_slice(&(resp.len() as u16).to_be_bytes());
         out.extend_from_slice(&resp);
-        if stream.write_all(&out).await.is_err() {
+        if timeout(TCP_FRAME_TIMEOUT, stream.write_all(&out))
+            .await
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "write timeout"))
+            .and_then(|r| r)
+            .is_err()
+        {
             return;
         }
-        let _ = stream.flush().await;
+        let _ = timeout(TCP_FRAME_TIMEOUT, stream.flush()).await;
     }
 }

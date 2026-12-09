@@ -1,5 +1,13 @@
 # Desain Redesign UI MyDns + Input DNS Bebas
 
+> **SUPERSEDED (2026-12-09):** This spec is historical. Current behavior:
+> PQC-only strict TLS/QUIC (aws-lc-rs, X25519MLKEM768 + SECP256R1MLKEM768,
+> no classical fallback), blind wire relay (no cache/rewriting), Windows
+> DNS-only mode plus optional MASQUE/Wintun VPN mode, Android DNS-only TUN.
+> Authoritative sources: current source code, commits 8ada816/f75c5d3, and
+> AGENTS.md. Do not implement from this document.
+
+
 Tanggal: 2026-12-06. Status: **diputus user 2026-12-06** (4 keputusan
 builder-check: TOML dibiarkan apa adanya / path DoT-DoQ
 terima+abaikan / reorder skip / syarat [[upstreams]] tetap wajib) —

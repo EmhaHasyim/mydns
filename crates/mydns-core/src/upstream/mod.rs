@@ -227,10 +227,18 @@ pub(crate) fn check_doh_content_length(
     proto: &str,
 ) -> Result<(), UpError> {
     if let Some(cl) = headers.get(http::header::CONTENT_LENGTH) {
-        if let Ok(n) = cl.to_str().unwrap_or("").parse::<usize>() {
-            if n > MAX_RESPONSE_BODY {
+        match cl.to_str().unwrap_or("").parse::<usize>() {
+            Ok(n) if n > MAX_RESPONSE_BODY => {
                 return Err(UpError::BadFrame(format!(
                     "{proto} content-length {n} exceeds {MAX_RESPONSE_BODY} bytes"
+                )));
+            }
+            Ok(_) => {}
+            // Unparseable length: reject early instead of silently
+            // falling back to the chunk cap (which still enforces MAX).
+            Err(_) => {
+                return Err(UpError::BadFrame(format!(
+                    "{proto} invalid content-length header"
                 )));
             }
         }
@@ -243,7 +251,7 @@ pub(crate) fn append_doh_chunk(
     chunk: &[u8],
     proto: &str,
 ) -> Result<(), UpError> {
-    if out.len() + chunk.len() > MAX_RESPONSE_BODY {
+    if out.len().saturating_add(chunk.len()) > MAX_RESPONSE_BODY {
         return Err(UpError::BadFrame(format!(
             "{proto} body exceeds {MAX_RESPONSE_BODY} bytes"
         )));

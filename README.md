@@ -23,6 +23,7 @@ a small pool (4). Spec: `docs/superpowers/specs/`.
 | Crate | What |
 |---|---|
 | `crates/mydns-core` | Shared engine: config parser, pool, transports, local server |
+| `crates/mydns-masque` | MASQUE (CONNECT-IP over HTTP/2) client used for the optional Windows VPN debut tunnel |
 | `crates/mydns-windows` | Windows shell: ratatui TUI (start/stop, upstream stats, log) over the DNS swap |
 | `crates/mydns-android` | Android shell: JNI shim + `VpnService` (Kotlin) |
 
@@ -69,6 +70,21 @@ Open a **new** PowerShell/cmd window afterwards so the PATH change is seen.
    Set-DnsClientServerAddress -InterfaceIndex <idx> -ResetServerAddresses
    ```
 
+## VPN mode (Windows, optional)
+
+Placing a `masque.conf` next to `config.toml` turns on VPN mode: on Start,
+after DNS is swapped to the local core, MyDns brings up a Wintun TUN via a
+MASQUE (CONNECT-IP/HTTP/2) tunnel to Cloudflare WARP and routes the default
+traffic through it (IPv4 + IPv6 half-routes). DNS still terminates at the
+local core — UDP/53 is intercepted before the tunnel — but TCP/53 is **not**
+intercepted and rides the tunnel plaintext to WARP. Requires `wintun.dll`
+next to `mydns.exe` (the release zip ships it; otherwise download from
+https://www.wintun.net) and an enrolled device (`private_key` +
+`endpoint_pub_key` PEMs, see `masque.example.conf`). If the TUN dies while
+running, the toggle flips back to stopped and DNS keeps running on the
+physical network until you press `S` again. Stopping MyDns always restores
+the original DNS servers (even if the tunnel stop itself fails).
+
 ## Config
 
 See `config.example.toml`. Malformed config fails at startup with a
@@ -91,6 +107,13 @@ cargo test --workspace
 
 *(Note: format only Rust files you touch via `rustfmt <file>` — untouched files carry pre-existing `cargo fmt` drift; see `AGENTS.md`.)*
 
+Dependency audit (`cargo audit`, 2026-12-09): the async-compression RUSTSEC-2024-0421
+vulnerability is fixed (no async-compression in the tree). Remaining warnings are
+transitive and pinned by two locked dependencies, not direct deps:
+`lru 0.12.5` (RUSTSEC-2026-0002 / -0253, unsound `IterMut` — via `ratatui` (pulled in by the Windows TUI)) and
+`serde 1.0.229` (yanked — via `time`/`bit-vec`, pulled in transitively). They clear
+when those upstreams update their locks; re-run `cargo audit` before each release.
+
 Cut a release by tagging `v*` — `.github/workflows/release.yml` builds
 `mydns.exe` and attaches the zip:
 
@@ -101,8 +124,10 @@ git tag v0.3.0; git push origin v0.3.0
 ## Platform notes
 
 - **Windows**: needs Administrator at run time (PowerShell
-  `Set-DnsClientServerAddress` on the default IPv4 route adapter);
-  installing does not.
+  `Set-DnsClientServerAddress` for both IPv4 and IPv6 DNS on the default
+  route adapter — `127.0.0.1` and `::1`); installing does not. The local
+  core binds both loopback families when configured on loopback, so a
+  client asking `::1` reaches it too.
 - **Android**: `VpnService` establishes a DNS-only TUN (`fd00::2/128`
   interface, DNS advertised as `fd00::3/128`) and forwards IPv6
   UDP/TCP packets for `fd00::3:53` to the core on `[::1]:15353`; all

@@ -18,7 +18,10 @@ pub fn certs(pem: &[u8]) -> Vec<CertificateDer<'static>> {
         .collect()
 }
 
-fn blocks(pem: &[u8], label: &str) -> Vec<Vec<u8>> {
+/// Decode every `label` block (e.g. `CERTIFICATE`, `PUBLIC KEY`,
+/// `EC PRIVATE KEY`) in `pem`. Public so sibling crates (`mydns-masque`)
+/// reuse this parser instead of duplicating base64/PEM handling.
+pub fn blocks(pem: &[u8], label: &str) -> Vec<Vec<u8>> {
     let text = String::from_utf8_lossy(pem);
     let begin = format!("-----BEGIN {label}-----");
     let end = format!("-----END {label}-----");

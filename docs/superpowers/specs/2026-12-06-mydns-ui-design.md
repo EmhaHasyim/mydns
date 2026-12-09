@@ -1,5 +1,13 @@
 # Desain UI MyDns — tech stack & rancangan
 
+> **SUPERSEDED (2026-12-09):** This spec is historical. Current behavior:
+> PQC-only strict TLS/QUIC (aws-lc-rs, X25519MLKEM768 + SECP256R1MLKEM768,
+> no classical fallback), blind wire relay (no cache/rewriting), Windows
+> DNS-only mode plus optional MASQUE/Wintun VPN mode, Android DNS-only TUN.
+> Authoritative sources: current source code, commits 8ada816/f75c5d3, and
+> AGENTS.md. Do not implement from this document.
+
+
 Tanggal: 2026-12-06. Status: **disetujui** (rancangan UI approved
 m01000; dua [[Decision]] builder-check diputus m01043: config Android
 = asset bawaan disalin, scope = Windows dulu/Android menyusul).

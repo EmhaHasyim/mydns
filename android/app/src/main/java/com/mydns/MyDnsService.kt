@@ -183,8 +183,10 @@ class MyDnsService : VpnService() {
                     val count = try {
                         input.read(buffer)
                     } catch (e: Exception) {
-                        if (running.get()) Log.e(TAG, "TUN read failed", e)
-                        break
+                        // ponytail: a transient read error must not kill the
+                        // forwarder while running — drop this read and retry.
+                        // Upgrade: count consecutive failures and give up.
+                        if (running.get()) Log.e(TAG, "TUN read failed (continuing)", e) else break
                     }
                     if (count <= 0) {
                         if (count < 0) break
@@ -330,6 +332,7 @@ class MyDnsService : VpnService() {
             if (payload.size < 2) return
             socket = Socket()
             socket.connect(InetSocketAddress(InetAddress.getByName(CORE_HOST), CORE_PORT), 5000)
+            socket.soTimeout = 5000
             val input = socket.getInputStream()
             val output = socket.getOutputStream()
             output.write(payload)
@@ -366,8 +369,8 @@ class MyDnsService : VpnService() {
         putShort(packet, udpStart, DNS_PORT)
         putShort(packet, udpStart + 2, destinationPort)
         putShort(packet, udpStart + 4, 8 + payload.size)
-        putShort(packet, udpStart + 6, transportChecksum(packet, 17, udpStart, 8 + payload.size))
         payload.copyInto(packet, udpStart + 8)
+        putShort(packet, udpStart + 6, transportChecksum(packet, 17, udpStart, 8 + payload.size))
         writeToTun(packet)
     }
 

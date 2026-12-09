@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/mydns-core", "crates/mydns-windows", "crates/mydns-android"]
+members = ["crates/mydns-core", "crates/mydns-windows", "crates/mydns-android", "crates/mydns-masque"]
 
 [workspace.package]
 version = "0.1.0"

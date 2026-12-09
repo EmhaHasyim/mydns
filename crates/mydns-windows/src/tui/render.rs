@@ -66,6 +66,20 @@ pub(super) fn header_lines(bind: &str, st: &UiState, width: usize) -> Vec<Line<'
     ]);
 
     let mut sub_spans = vec![Span::styled(format!("   {bind} · {iface_label}"), meta)];
+    if st.vpn_available {
+        sub_spans.push(Span::styled(
+            if st.vpn {
+                "   ⛨ VPN"
+            } else {
+                "   ⛨ VPN off"
+            },
+            if st.vpn {
+                Style::default().fg(theme::ACCENT).bg(theme::BG)
+            } else {
+                meta
+            },
+        ));
+    }
     if st.running {
         let ok: u64 = st.stats.iter().map(|s| s.successes).sum();
         let fail: u64 = st.stats.iter().map(|s| s.failures).sum();
@@ -551,6 +565,8 @@ mod tests {
             rows_broken: false,
             last_error: Some("bind: Access is denied".into()),
             final_restore_error: None,
+            vpn: false,
+            vpn_available: false,
         };
         let ring = new_log_ring();
         push_log(

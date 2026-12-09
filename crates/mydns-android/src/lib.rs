@@ -39,6 +39,9 @@ static LOG_RING: StdMutex<VecDeque<String>> = StdMutex::new(VecDeque::new());
 static LOG_INIT: Once = Once::new();
 static IS_STARTING: AtomicBool = AtomicBool::new(false);
 static IS_RUNNING: AtomicBool = AtomicBool::new(false);
+/// Set by `jni_stop` before joining: a second stop attempt must not block
+/// on a thread that already failed to join.
+static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 fn hms_prefix() -> String {
     let secs = std::time::SystemTime::now()
@@ -159,6 +162,7 @@ pub fn jni_start(config_path: &str) -> bool {
         return false;
     }
     set_last_error(None);
+    STOP_REQUESTED.store(false, Ordering::SeqCst);
     IS_RUNNING.store(false, Ordering::SeqCst);
     IS_STARTING.store(true, Ordering::SeqCst);
 
@@ -232,15 +236,46 @@ pub fn jni_start(config_path: &str) -> bool {
 }
 
 /// Stop the core. Safe to call when not running (no-op) or twice.
+/// The join is bounded: a watchdog thread owns the handle so a stuck core
+/// thread can never freeze the JNI caller forever.
 pub fn jni_stop() {
     *POOL.lock().unwrap_or_else(|p| p.into_inner()) = None;
     IS_STARTING.store(false, Ordering::SeqCst);
     IS_RUNNING.store(false, Ordering::SeqCst);
+    STOP_REQUESTED.store(true, Ordering::SeqCst);
     if let Some(tx) = STOP_TX.lock().unwrap_or_else(|p| p.into_inner()).take() {
         let _ = tx.send(());
     }
     if let Some(h) = STATE.lock().unwrap_or_else(|p| p.into_inner()).take() {
-        let _ = h.join();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let _ = h.join();
+            let _ = done_tx.send(());
+        });
+        if done_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .is_err()
+        {
+            eprintln!("mydns-android: core thread did not exit within 10s; abandoning handle");
+            push_android_log(
+                "mydns-android: core thread did not exit within 10s; abandoning handle".into(),
+            );
+        }
+    }
+}
+
+/// Run `f` under `catch_unwind`; on panic return `fallback` and log it.
+/// A panic crossing the JNI boundary aborts the whole app process, so no
+/// exported entry point may let one escape.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn guarded<T, F: FnOnce() -> T>(name: &str, fallback: T, f: F) -> T {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(v) => v,
+        Err(_) => {
+            eprintln!("mydns-android: {name} panicked (caught at JNI boundary)");
+            push_android_log(format!("mydns-android: {name} panicked (caught)"));
+            fallback
+        }
     }
 }
 
@@ -460,7 +495,7 @@ pub extern "system" fn Java_com_mydns_MyDnsService_nativeStart(
     let Some(path) = read_jstring(&mut env, &config_path) else {
         return 0;
     };
-    if jni_start(&path) {
+    if guarded("nativeStart", false, || jni_start(&path)) {
         1
     } else {
         0
@@ -473,7 +508,7 @@ pub extern "system" fn Java_com_mydns_MyDnsService_nativeStop(
     _env: jni::JNIEnv,
     _this: jni::objects::JObject,
 ) {
-    jni_stop();
+    guarded("nativeStop", (), || jni_stop());
 }
 
 #[cfg(target_os = "android")]
@@ -482,7 +517,7 @@ pub extern "system" fn Java_com_mydns_MyDnsService_nativeState(
     mut env: jni::JNIEnv,
     _cls: jni::objects::JClass,
 ) -> jni::sys::jstring {
-    make_jstring(&mut env, jni_state())
+    make_jstring(&mut env, &guarded("nativeState", "STOPPED", jni_state))
 }
 
 #[cfg(target_os = "android")]
@@ -491,7 +526,10 @@ pub extern "system" fn Java_com_mydns_MyDnsService_nativeLastError(
     mut env: jni::JNIEnv,
     _cls: jni::objects::JClass,
 ) -> jni::sys::jstring {
-    make_jstring(&mut env, &jni_last_error())
+    make_jstring(
+        &mut env,
+        &guarded("nativeLastError", String::new(), jni_last_error),
+    )
 }
 
 #[cfg(target_os = "android")]
@@ -500,7 +538,7 @@ pub extern "system" fn Java_com_mydns_MyDnsService_nativeStats(
     mut env: jni::JNIEnv,
     _cls: jni::objects::JClass,
 ) -> jni::sys::jstring {
-    make_jstring(&mut env, &jni_stats())
+    make_jstring(&mut env, &guarded("nativeStats", String::new(), jni_stats))
 }
 
 #[cfg(target_os = "android")]
@@ -509,7 +547,7 @@ pub extern "system" fn Java_com_mydns_MyDnsService_nativeLogs(
     mut env: jni::JNIEnv,
     _cls: jni::objects::JClass,
 ) -> jni::sys::jstring {
-    make_jstring(&mut env, &jni_logs())
+    make_jstring(&mut env, &guarded("nativeLogs", String::new(), jni_logs))
 }
 
 #[cfg(target_os = "android")]
@@ -520,7 +558,10 @@ pub extern "system" fn Java_com_mydns_MyDnsService_nativeParseDns(
     input: jni::objects::JString,
 ) -> jni::sys::jstring {
     let text = read_jstring(&mut env, &input).unwrap_or_default();
-    make_jstring(&mut env, &jni_parse_dns(&text))
+    let out = guarded("nativeParseDns", "ERR|internal error".to_string(), || {
+        jni_parse_dns(&text)
+    });
+    make_jstring(&mut env, &out)
 }
 
 #[cfg(target_os = "android")]
@@ -533,7 +574,12 @@ pub extern "system" fn Java_com_mydns_MyDnsService_nativeDnsProfiles(
     let Some(path) = read_jstring(&mut env, &config_path) else {
         return make_jstring(&mut env, "ERR|invalid config path");
     };
-    make_jstring(&mut env, &jni_dns_profiles(&path))
+    let out = guarded(
+        "nativeDnsProfiles",
+        "ERR|internal error".to_string(),
+        || jni_dns_profiles(&path),
+    );
+    make_jstring(&mut env, &out)
 }
 
 #[cfg(target_os = "android")]
@@ -549,8 +595,26 @@ pub extern "system" fn Java_com_mydns_MyDnsService_nativeSaveDnsSelection(
         return make_jstring(&mut env, "ERR|invalid config path");
     };
     let lines = read_jstring(&mut env, &raw_lines).unwrap_or_default();
-    make_jstring(
-        &mut env,
-        &jni_save_dns_selection(&path, &lines, selected_index),
-    )
+    let out = guarded(
+        "nativeSaveDnsSelection",
+        "ERR|internal error".to_string(),
+        || jni_save_dns_selection(&path, &lines, selected_index),
+    );
+    make_jstring(&mut env, &out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guarded_swallows_panic_and_returns_fallback() {
+        let out = guarded("test", 42, || panic!("boom"));
+        assert_eq!(out, 42);
+    }
+
+    #[test]
+    fn guarded_passes_through_value() {
+        assert_eq!(guarded("test", 0, || 7), 7);
+    }
 }
